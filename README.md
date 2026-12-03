@@ -21,7 +21,7 @@ For some signed-in accounts, YouTube sends every Short back to the Shorts player
 
 Until YouTube stops doing this, the only way to get the normal player for those Shorts is to watch them signed out: sign out of YouTube, or use a private window. Extensions are off in private windows by default, so allow this one there first. In Firefox, open `about:addons`, click the extension, and set **Run in Private Windows** to **Allow**. In Chrome, Brave, or Edge, open `chrome://extensions`, click **Details** under the extension, and turn on the setting that allows it in Incognito (or private) windows.
 
-There is no setting to change, but please report it: each report helps show how many accounts YouTube is doing this to. The notice's **Report it** button opens [this form](https://github.com/j127/youtube_shorts_normal_player/issues/new?template=shorts-player-notice.yaml) with the details filled in, and every question on it is optional. It needs a free GitHub account. Background is in [issue #27](https://github.com/j127/youtube_shorts_normal_player/issues/27).
+There is no setting to change, but please report it: each report helps show how many accounts YouTube is doing this to. The notice's **Report it** button opens [this form](https://github.com/j127/youtube_shorts_normal_player/issues/new?template=shorts-player-notice.yaml) with the details filled in, and every question on it is optional. It needs a free GitHub account. To hear about any progress, subscribe to [issue #54](https://github.com/j127/youtube_shorts_normal_player/issues/54).
 
 ## Development
 

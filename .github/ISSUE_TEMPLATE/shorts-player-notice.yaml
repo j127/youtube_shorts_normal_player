@@ -10,7 +10,7 @@ body:
       value: |
         Thanks for reporting this! YouTube seems to be sending Shorts back to the Shorts player for some signed-in accounts, so the extension can't open them in the normal player. Each report helps show how many people this affects.
 
-        Every question is optional, and the extension has filled in what it could, so you can submit the form as it is. Background is in [issue #27](https://github.com/j127/youtube_shorts_normal_player/issues/27).
+        Every question is optional, and the extension has filled in what it could, so you can submit the form as it is. To hear about any progress, subscribe to [issue #54](https://github.com/j127/youtube_shorts_normal_player/issues/54).
 
         ### How to check whether it's your account
 
