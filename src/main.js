@@ -87,7 +87,9 @@ function isRedirectLoop(videoId, now = Date.now()) {
 }
 
 // Shorts player fallback. For some signed-in accounts YouTube sends /watch back to
-// /shorts/ on its server (issue #27). background.js catches that and lets the Short
+// /shorts/ on its server (issue #27). Since December 2026 it does this to some
+// signed-out visitors too, decided per visitor cookie (issue #54), so the notice
+// doesn't say it's the account. background.js catches that and lets the Short
 // load with FALLBACK_PARAM added, and the loop guard above catches a bounce that
 // happens inside the page. Either way the tab is marked, so later Shorts in it open
 // in the Shorts player without a reload, and a notice says why. The mark lasts for
@@ -344,9 +346,9 @@ function renderFallbackNotice() {
 
   const message = document.createElement("p");
   message.textContent =
-    "YouTube keeps sending this Short back to the Shorts player for the account " +
-    "you're signed in with, so it can't open in the normal player. It looks like " +
-    "a YouTube test on some accounts. Please report it so we can see how many " +
+    "YouTube keeps sending this Short back to the Shorts player, so it can't open " +
+    "in the normal player. It looks like a YouTube test on some accounts, and on " +
+    "some browsers when signed out. Please report it so we can see how many " +
     "people it affects.";
 
   const links = document.createElement("p");

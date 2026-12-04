@@ -568,7 +568,13 @@ describe("fallback notice", () => {
     const page = loadContentScript(LET_THROUGH, { readyState: "complete" });
     const { text, links } = noticeParts(page.notice);
     expect(text).toContain("YouTube Shorts Normal Player");
-    expect(text).toContain("Shorts player for the account you're signed in");
+    expect(text).toContain(
+      "keeps sending this Short back to the Shorts player"
+    );
+    // YouTube does it to some signed-out browsers too, so the notice can't
+    // blame the signed-in account.
+    expect(text).toContain("some browsers when signed out");
+    expect(text).not.toContain("account you're signed in with");
     expect(text).toContain("Please report it");
     expect(links.map((a) => a.textContent)).toEqual([
       "Report it",
