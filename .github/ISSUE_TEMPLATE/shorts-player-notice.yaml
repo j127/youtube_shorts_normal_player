@@ -8,7 +8,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting this! YouTube seems to be sending Shorts back to the Shorts player for some signed-in accounts, so the extension can't open them in the normal player. Each report helps show how many people this affects.
+        Thanks for reporting this! YouTube seems to be sending Shorts back to the Shorts player for some signed-in accounts and some signed-out visitors, so the extension can't open them in the normal player. Each report helps show how many people this affects.
 
         Every question is optional, and the extension has filled in what it could, so you can submit the form as it is. To hear about any progress, subscribe to [issue #54](https://github.com/j127/youtube_shorts_normal_player/issues/54).
 
@@ -19,6 +19,8 @@ body:
         1. Sign out of YouTube: click your profile picture, then **Sign out**. This signs you out of Google in this browser too, so sign back in when you're done.
         2. Open a new tab and paste in a link to a different Short.
         3. Note which player it opens in. To check a different Google account, sign in with it and do the same with another Short.
+
+        YouTube does it to some signed-out visitors too: signed out, it decides per browser, using YouTube's cookies. So if it still happens signed out, try a new private window as well, because it starts with new cookies.
 
         A private window works instead of signing out, but extensions are off in private windows by default. To allow this one: in Firefox, open `about:addons`, click the extension, and set **Run in Private Windows** to **Allow**. In Chrome, Brave, or Edge, open `chrome://extensions`, click **Details** under the extension, and turn on the setting that allows it in Incognito (or private) windows.
   - type: dropdown
