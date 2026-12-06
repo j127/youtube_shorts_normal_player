@@ -385,6 +385,10 @@ function renderFallbackNotice() {
 const IN_PAGE_TIMEOUT_MS = 8000;
 // How long to wait for YouTube's app to finish starting up.
 const APP_READY_TIMEOUT_MS = 10000;
+// If YouTube sends a Short back to the Shorts player this soon after it opened in
+// the normal player, the in-page navigation counts as failed. Otherwise the two
+// players could take turns forever.
+const IN_PAGE_BOUNCE_MS = 10000;
 // YouTube's ID for the watch page, which its own watch links carry.
 const WATCH_ROOT_VE = 3832;
 
@@ -392,12 +396,17 @@ const WATCH_ROOT_VE = 3832;
 let appReady = false;
 // A YouTube navigation is running. Ours waits for it to finish.
 let navigating = false;
-// The current navigation came from the back or forward button.
+// The current navigation came from the back or forward button. Cleared once its
+// yt-navigate-start has been handled, or at yt-navigate-finish.
 let historyNavigation = false;
-// An in-page navigation waiting for YouTube's app: { run, timer }.
+// An in-page navigation waiting for YouTube's app: { videoId, run, timer }.
 let pendingInPage = null;
-// The in-page navigation being checked: { videoId, fail, timer }.
+// The in-page navigation being checked: { videoId, fail, timer, started, late }.
+// started: YouTube began opening the normal player for it. late: the check timed
+// out while YouTube was still at it.
 let inPageCheck = null;
+// The last Short that opened in the normal player this way: { videoId, at }.
+let lastInPage = null;
 // Videos that YouTube kept on the Shorts player on this page, so they aren't tried again.
 const failedInPage = new Set();
 
@@ -417,11 +426,12 @@ function afterParse(fn) {
  * Run fn when YouTube's app can take a navigation: once a navigation of its own
  * has finished on this page, and not while one is running. A newer call replaces
  * a waiting one.
+ * @param {string} videoId - The Short that fn opens.
  * @param {() => void} fn
  * @param {() => void} onTimeout - Called instead if the app isn't ready within
  *   APP_READY_TIMEOUT_MS.
  */
-function whenAppIdle(fn, onTimeout) {
+function whenAppIdle(videoId, fn, onTimeout) {
   if (pendingInPage) clearTimeout(pendingInPage.timer);
   pendingInPage = null;
   if (appReady && !navigating) {
@@ -432,7 +442,7 @@ function whenAppIdle(fn, onTimeout) {
     pendingInPage = null;
     onTimeout();
   }, APP_READY_TIMEOUT_MS);
-  pendingInPage = { run: fn, timer };
+  pendingInPage = { videoId, run: fn, timer };
 }
 
 /**
@@ -454,9 +464,16 @@ function checkInPage(timedOut) {
   if (isWatching(videoId)) {
     clearTimeout(timer);
     inPageCheck = null;
+    lastInPage = { videoId, at: Date.now() };
     // Opening this Short again later on this page should work the same way.
     lastTarget = null;
   } else if (timedOut) {
+    // YouTube is still opening the normal player (a slow connection), so let
+    // yt-navigate-finish decide.
+    if (inPageCheck.started && navigating) {
+      inPageCheck.late = true;
+      return;
+    }
     inPageCheck = null;
     fail();
   }
@@ -493,6 +510,8 @@ function navigateInPage(app, watchUrl, fail) {
     videoId,
     fail,
     timer: setTimeout(() => checkInPage(true), IN_PAGE_TIMEOUT_MS),
+    started: false,
+    late: false,
   };
   app.dispatchEvent(
     new CustomEvent("yt-navigate", { detail, bubbles: true, composed: true })
@@ -515,14 +534,63 @@ function openInPage(watchUrl) {
     failedInPage.add(videoId);
     showFallbackNotice();
   };
+  // YouTube sent the Short back to the Shorts player right after it opened in the
+  // normal player, so opening it again would only start that over.
+  if (
+    lastInPage &&
+    lastInPage.videoId === videoId &&
+    Date.now() - lastInPage.at < IN_PAGE_BOUNCE_MS
+  ) {
+    lastInPage = null;
+    fail();
+    return;
+  }
   afterParse(() => {
     const app = document.querySelector("ytd-app");
     if (!app) {
       fail();
       return;
     }
-    whenAppIdle(() => navigateInPage(app, watchUrl, fail), fail);
+    whenAppIdle(videoId, () => navigateInPage(app, watchUrl, fail), fail);
   });
+}
+
+/**
+ * yt-navigate-start, with a URL we could read. If the user went somewhere else
+ * (a click, or the back or forward button), drop a waiting in-page navigation and
+ * stop checking a running one, so neither takes them back to the Short or shows
+ * the notice. Keep both if YouTube is opening that Short: in the normal player
+ * (our navigation), or in the Shorts player, which the check then counts as failed.
+ * @param {string} url - Where YouTube is navigating to.
+ */
+function onNavigateStart(url) {
+  let target;
+  try {
+    target = new URL(url, window.location.origin);
+  } catch {
+    return;
+  }
+  const shortsId = getShortsVideoId(target.pathname);
+  const watchId =
+    target.pathname === "/watch" ? target.searchParams.get("v") : null;
+
+  if (
+    pendingInPage &&
+    (historyNavigation || shortsId !== pendingInPage.videoId)
+  ) {
+    clearTimeout(pendingInPage.timer);
+    pendingInPage = null;
+    // So opening that Short again isn't skipped as already handled.
+    lastTarget = null;
+  }
+  if (!inPageCheck) return;
+  if (watchId === inPageCheck.videoId && !historyNavigation) {
+    inPageCheck.started = true;
+  } else if (historyNavigation || shortsId !== inPageCheck.videoId) {
+    clearTimeout(inPageCheck.timer);
+    inPageCheck = null;
+    lastTarget = null;
+  }
 }
 
 /**
@@ -533,7 +601,7 @@ function onNavigateFinish() {
   appReady = true;
   navigating = false;
   historyNavigation = false;
-  checkInPage(false);
+  checkInPage(Boolean(inPageCheck && inPageCheck.late));
   if (pendingInPage) {
     const { run, timer } = pendingInPage;
     pendingInPage = null;
@@ -634,7 +702,13 @@ handleRedirect(window.location.href);
 document.addEventListener("yt-navigate-start", (e) => {
   navigating = true;
   const url = e.detail?.url;
-  if (typeof url === "string") handleRedirect(url);
+  if (typeof url !== "string") return;
+  onNavigateStart(url);
+  handleRedirect(url);
+  // That was the navigation the back or forward button started, if any. Clear the
+  // flag now rather than at yt-navigate-finish, so a click right after it (which
+  // cuts that navigation short) isn't taken for the back button too.
+  historyNavigation = false;
 });
 // Fired when that navigation is done, and after the first page has loaded. The
 // in-page navigation waits for it.

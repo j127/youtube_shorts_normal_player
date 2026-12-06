@@ -63,7 +63,8 @@ function createApp() {
 // Just enough of window and document for main.js's top-level code. Records
 // every location.replace() and exposes the listeners it registers. Pass `app`
 // (from createApp) for the desktop site's <ytd-app>; without it the page is
-// like m.youtube.com, which has none.
+// like m.youtube.com, which has none. Date.now() reads a clock that only moves
+// with tick().
 function loadContentScript(
   href,
   {
@@ -73,9 +74,11 @@ function loadContentScript(
     extensionApi = { runtime: { getManifest: () => ({ version: "1.6.2" }) } },
     app = null,
     cloneInto = undefined,
+    now = 1_000_000,
   } = {}
 ) {
   let current = new URL(href);
+  let clock = now;
   const replaced = [];
   const listeners = { document: {}, window: {} };
   const addListener = (target) => (type, fn) =>
@@ -90,6 +93,7 @@ function loadContentScript(
   const context = {
     URL,
     URLSearchParams,
+    Date: { now: () => clock },
     CustomEvent: class {
       constructor(type, init = {}) {
         this.type = type;
@@ -173,6 +177,8 @@ function loadContentScript(
     },
     // YouTube's router changes the URL without loading a new page.
     setUrl: (next) => (current = new URL(next, current)),
+    // Move the clock that Date.now() reads.
+    tick: (ms) => (clock += ms),
     fire: (type, detail) => callListeners("document", type, { detail }),
     // Like a browser, readyState changes before DOMContentLoaded fires.
     domReady: () => {
@@ -701,13 +707,143 @@ describe("in-page navigation to the normal player (bounced tabs)", () => {
     expect(opened(app)).toEqual(["abc123", "xyz789"]);
   });
 
-  test("can open the same Short again after it worked", () => {
+  test("can open the same Short again later after it worked", () => {
+    const { app, page } = landed();
+    page.setUrl("/watch?v=abc123");
+    page.fire("yt-navigate-finish");
+    page.tick(10000);
+    page.setUrl("/shorts/abc123");
+    page.mutate();
+    expect(opened(app)).toEqual(["abc123", "abc123"]);
+    expect(page.notice).toBeNull();
+  });
+
+  test("shows the notice if YouTube sends the Short back right after it opened", () => {
+    const { app, page } = landed();
+    page.setUrl("/watch?v=abc123");
+    page.fire("yt-navigate-finish");
+
+    // YouTube's app moves on to the Shorts player by itself.
+    page.tick(3000);
+    page.fire("yt-navigate-start", { url: "/shorts/abc123" });
+    page.setUrl("/shorts/abc123");
+    page.fire("yt-navigate-finish");
+    page.mutate();
+    expect(opened(app)).toEqual(["abc123"]);
+    expect(page.notice).not.toBeNull();
+
+    // And doesn't try that Short again on this page.
+    page.tick(60000);
+    page.fire("yt-navigate-start", { url: "/shorts/abc123" });
+    page.fire("yt-navigate-finish");
+    expect(opened(app)).toEqual(["abc123"]);
+  });
+
+  test("notices a quick bounce back found by the URL check too", () => {
     const { app, page } = landed();
     page.setUrl("/watch?v=abc123");
     page.fire("yt-navigate-finish");
     page.setUrl("/shorts/abc123");
     page.mutate();
+    expect(opened(app)).toEqual(["abc123"]);
+    expect(page.notice).not.toBeNull();
+  });
+
+  test("drops a waiting in-page navigation when the user goes somewhere else", () => {
+    const { app, page } = landed();
+    page.setUrl("/watch?v=abc123");
+    page.fire("yt-navigate-finish");
+
+    // A click on a Short, then on a video before YouTube's app got there.
+    page.fire("yt-navigate-start", { url: "/shorts/xyz789" });
+    page.fire("yt-navigate-start", { url: "/watch?v=other11" });
+    page.setUrl("/watch?v=other11");
+    page.fire("yt-navigate-finish");
+    expect(opened(app)).toEqual(["abc123"]);
+    expect(page.waiting).toEqual([]);
+    expect(page.notice).toBeNull();
+
+    // That Short still opens when clicked again.
+    page.fire("yt-navigate-start", { url: "/shorts/xyz789" });
+    page.setUrl("/shorts/xyz789");
+    page.fire("yt-navigate-finish");
+    expect(opened(app)).toEqual(["abc123", "xyz789"]);
+  });
+
+  test("keeps a waiting in-page navigation when YouTube's navigation is to that Short", () => {
+    const app = createApp();
+    const page = loadContentScript(LET_THROUGH, { app });
+    page.domReady();
+    page.fire("yt-navigate-start", { url: "/shorts/abc123" });
+    page.fire("yt-navigate-finish");
+    expect(opened(app)).toEqual(["abc123"]);
+  });
+
+  test("drops a waiting in-page navigation for the back button", () => {
+    const { app, page } = landed();
+    page.setUrl("/watch?v=abc123");
+    page.fire("yt-navigate-finish");
+
+    page.fire("yt-navigate-start", { url: "/shorts/xyz789" });
+    page.popstate("/shorts/xyz789");
+    page.fire("yt-navigate-start", { url: "/shorts/xyz789" });
+    page.fire("yt-navigate-finish");
+    expect(opened(app)).toEqual(["abc123"]);
+    expect(page.notice).toBeNull();
+  });
+
+  test("stops checking when the user goes somewhere else first", () => {
+    const { app, page } = landed();
+    page.fire("yt-navigate-start", { url: "/watch?v=other11" });
+    page.setUrl("/watch?v=other11");
+    page.fire("yt-navigate-finish");
+    expect(page.waiting).toEqual([]);
+    expect(page.notice).toBeNull();
+
+    // The Short can be opened again, since it wasn't refused.
+    page.fire("yt-navigate-start", { url: "/shorts/abc123" });
+    page.setUrl("/shorts/abc123");
+    page.fire("yt-navigate-finish");
     expect(opened(app)).toEqual(["abc123", "abc123"]);
+  });
+
+  test("stops checking when the back button is pressed first", () => {
+    const { page } = landed();
+    page.popstate("/watch?v=other11");
+    page.fire("yt-navigate-start", { url: "/watch?v=other11" });
+    page.fire("yt-navigate-finish");
+    expect(page.waiting).toEqual([]);
+    expect(page.notice).toBeNull();
+  });
+
+  test("waits for a slow normal player instead of showing the notice", () => {
+    const { page } = landed();
+    // YouTube starts opening the normal player but takes a while.
+    page.fire("yt-navigate-start", { url: "/watch?v=abc123" });
+    page.runTimers(8000);
+    expect(page.notice).toBeNull();
+    page.setUrl("/watch?v=abc123");
+    page.fire("yt-navigate-finish");
+    expect(page.notice).toBeNull();
+  });
+
+  test("shows the notice if a slow navigation ends on the Shorts player", () => {
+    const { page } = landed();
+    page.fire("yt-navigate-start", { url: "/watch?v=abc123" });
+    page.runTimers(8000);
+    page.fire("yt-navigate-finish");
+    expect(page.notice).not.toBeNull();
+  });
+
+  test("shows the notice if YouTube opens the Short in the Shorts player instead", () => {
+    const { app, page } = landed();
+    page.fire("yt-navigate-start", { url: "/watch?v=abc123" });
+    page.fire("yt-navigate-start", { url: "/shorts/abc123" });
+    page.fire("yt-navigate-finish");
+    expect(page.notice).toBeNull();
+    page.runTimers(8000);
+    expect(page.notice).not.toBeNull();
+    expect(opened(app)).toEqual(["abc123"]);
   });
 
   test("doesn't try a Short again on the page after YouTube refused it", () => {
@@ -742,6 +878,34 @@ describe("in-page navigation to the normal player (bounced tabs)", () => {
 
     // A Short opened afterwards is handled again.
     page.fire("yt-navigate-start", { url: "/shorts/xyz789" });
+    page.fire("yt-navigate-finish");
+    expect(opened(app)).toEqual(["abc123", "xyz789"]);
+  });
+
+  test("leaves a back-button Short alone when YouTube's event can't be read", () => {
+    const { app, page } = landed();
+    page.setUrl("/watch?v=abc123");
+    page.fire("yt-navigate-finish");
+
+    page.popstate("/shorts/abc123");
+    page.fire("yt-navigate-start", null);
+    page.mutate();
+    page.fire("yt-navigate-finish");
+    page.mutate();
+    expect(opened(app)).toEqual(["abc123"]);
+    expect(page.notice).toBeNull();
+  });
+
+  test("opens a Short clicked right after the back button", () => {
+    const { app, page } = landed();
+    page.setUrl("/watch?v=abc123");
+    page.fire("yt-navigate-finish");
+
+    page.popstate("/watch?v=other11");
+    page.fire("yt-navigate-start", { url: "/watch?v=other11" });
+    // Clicked before that navigation finished.
+    page.fire("yt-navigate-start", { url: "/shorts/xyz789" });
+    page.setUrl("/shorts/xyz789");
     page.fire("yt-navigate-finish");
     expect(opened(app)).toEqual(["abc123", "xyz789"]);
   });
