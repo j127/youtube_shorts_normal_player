@@ -94,6 +94,9 @@ function isRedirectLoop(videoId, now = Date.now()) {
 // happens inside the page. Either way the tab is marked, so later Shorts in it open
 // in the Shorts player without a reload, and a notice says why. The mark lasts for
 // the tab's session: a new tab tries the normal player again.
+// Now a marked tab's Shorts first get an in-page navigation to the normal player
+// (see "In-page navigation" below), so the Shorts player and the notice are only
+// what's left when YouTube refuses that too.
 // Must match FALLBACK_PARAM in background.js and the allow rule in rules.json.
 const FALLBACK_PARAM = "ysnp_fallback";
 const FALLBACK_KEY = "youtubeShortsNormalPlayer:fallback";
@@ -146,12 +149,12 @@ function isFallbackActive() {
 }
 
 /**
- * Remember that YouTube refuses the normal player in this tab, and say so.
+ * Remember that YouTube refuses the normal player in this tab. The notice comes
+ * later, if the in-page navigation fails too.
  */
-function activateFallback() {
+function markFallback() {
   fallbackActive = true;
   writeSession(FALLBACK_KEY, "1");
-  showFallbackNotice();
 }
 
 /**
@@ -369,6 +372,176 @@ function renderFallbackNotice() {
   setTimeout(() => host.remove(), NOTICE_TIMEOUT_MS);
 }
 
+// In-page navigation. YouTube's redirect from /watch to /shorts/ is its answer to a
+// full page load. When YouTube navigates inside the page (a click on a video), it
+// asks its API for the video instead (POST /youtubei/v1/get_watch), and in December
+// 2026 that didn't redirect, so a Short that YouTube bounces still opened in the
+// normal player that way. This fires YouTube's own navigation event on <ytd-app>,
+// the desktop site's app element. m.youtube.com has no <ytd-app>, and YouTube could
+// start redirecting in its API too, so the Shorts player and notice stay as the
+// backup. Only bounced tabs use this: elsewhere a full page load is simpler and
+// doesn't depend on YouTube's internals.
+// How long YouTube gets to open the normal player after the event.
+const IN_PAGE_TIMEOUT_MS = 8000;
+// How long to wait for YouTube's app to finish starting up.
+const APP_READY_TIMEOUT_MS = 10000;
+// YouTube's ID for the watch page, which its own watch links carry.
+const WATCH_ROOT_VE = 3832;
+
+// YouTube's app has finished a navigation on this page, so it can take ours.
+let appReady = false;
+// A YouTube navigation is running. Ours waits for it to finish.
+let navigating = false;
+// The current navigation came from the back or forward button.
+let historyNavigation = false;
+// An in-page navigation waiting for YouTube's app: { run, timer }.
+let pendingInPage = null;
+// The in-page navigation being checked: { videoId, fail, timer }.
+let inPageCheck = null;
+// Videos that YouTube kept on the Shorts player on this page, so they aren't tried again.
+const failedInPage = new Set();
+
+/**
+ * Run fn once the page is parsed. This script runs before that.
+ * @param {() => void} fn
+ */
+function afterParse(fn) {
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", fn, { once: true });
+  } else {
+    fn();
+  }
+}
+
+/**
+ * Run fn when YouTube's app can take a navigation: once a navigation of its own
+ * has finished on this page, and not while one is running. A newer call replaces
+ * a waiting one.
+ * @param {() => void} fn
+ * @param {() => void} onTimeout - Called instead if the app isn't ready within
+ *   APP_READY_TIMEOUT_MS.
+ */
+function whenAppIdle(fn, onTimeout) {
+  if (pendingInPage) clearTimeout(pendingInPage.timer);
+  pendingInPage = null;
+  if (appReady && !navigating) {
+    fn();
+    return;
+  }
+  const timer = setTimeout(() => {
+    pendingInPage = null;
+    onTimeout();
+  }, APP_READY_TIMEOUT_MS);
+  pendingInPage = { run: fn, timer };
+}
+
+/**
+ * @param {string} videoId
+ * @returns {boolean} True if the page is the normal player for videoId.
+ */
+function isWatching(videoId) {
+  const url = new URL(window.location.href);
+  return url.pathname === "/watch" && url.searchParams.get("v") === videoId;
+}
+
+/**
+ * See whether the in-page navigation opened the normal player.
+ * @param {boolean} timedOut - True once IN_PAGE_TIMEOUT_MS has passed.
+ */
+function checkInPage(timedOut) {
+  if (!inPageCheck) return;
+  const { videoId, fail, timer } = inPageCheck;
+  if (isWatching(videoId)) {
+    clearTimeout(timer);
+    inPageCheck = null;
+    // Opening this Short again later on this page should work the same way.
+    lastTarget = null;
+  } else if (timedOut) {
+    inPageCheck = null;
+    fail();
+  }
+}
+
+/**
+ * Ask YouTube's app to open the Short in the normal player, the way a click on a
+ * video does.
+ * @param {Element} app - The page's <ytd-app>.
+ * @param {URL} watchUrl - The Short's /watch URL.
+ * @param {() => void} fail - Called if the page isn't the normal player for the
+ *   Short within IN_PAGE_TIMEOUT_MS.
+ */
+function navigateInPage(app, watchUrl, fail) {
+  const videoId = watchUrl.searchParams.get("v");
+  let detail = {
+    endpoint: {
+      commandMetadata: {
+        webCommandMetadata: {
+          url: watchUrl.pathname + watchUrl.search,
+          webPageType: "WEB_PAGE_TYPE_WATCH",
+          rootVe: WATCH_ROOT_VE,
+        },
+      },
+      watchEndpoint: { videoId },
+    },
+  };
+  // Firefox: the page can only read an object from a content script once it's
+  // copied into the page. Chrome copies event details between them by itself.
+  if (typeof cloneInto === "function") detail = cloneInto(detail, window);
+
+  if (inPageCheck) clearTimeout(inPageCheck.timer);
+  inPageCheck = {
+    videoId,
+    fail,
+    timer: setTimeout(() => checkInPage(true), IN_PAGE_TIMEOUT_MS),
+  };
+  app.dispatchEvent(
+    new CustomEvent("yt-navigate", { detail, bubbles: true, composed: true })
+  );
+}
+
+/**
+ * Open a Short in the normal player with an in-page navigation, in a tab where
+ * YouTube redirects full page loads of /watch to /shorts/. Shows the notice if
+ * that fails, or if the page has no <ytd-app> to navigate with (m.youtube.com).
+ * @param {URL} watchUrl - The Short's /watch URL.
+ */
+function openInPage(watchUrl) {
+  const videoId = watchUrl.searchParams.get("v");
+  if (failedInPage.has(videoId)) {
+    showFallbackNotice();
+    return;
+  }
+  const fail = () => {
+    failedInPage.add(videoId);
+    showFallbackNotice();
+  };
+  afterParse(() => {
+    const app = document.querySelector("ytd-app");
+    if (!app) {
+      fail();
+      return;
+    }
+    whenAppIdle(() => navigateInPage(app, watchUrl, fail), fail);
+  });
+}
+
+/**
+ * yt-navigate-finish: YouTube's app finished a navigation, so a waiting in-page
+ * navigation can go, and a running one can be checked.
+ */
+function onNavigateFinish() {
+  appReady = true;
+  navigating = false;
+  historyNavigation = false;
+  checkInPage(false);
+  if (pendingInPage) {
+    const { run, timer } = pendingInPage;
+    pendingInPage = null;
+    clearTimeout(timer);
+    run();
+  }
+}
+
 // The last URL handleRedirect decided on. One navigation can trigger several
 // checks (and the MutationObserver fires many times), so each target is handled once.
 let lastTarget = null;
@@ -386,11 +559,15 @@ function handleRedirect(target) {
   // YouTube sends this tab's Shorts back to the Shorts player, so redirecting
   // would only reload the page.
   if (isFallbackActive()) {
-    showFallbackNotice();
+    // The in-page navigation adds a history entry, so the back button leads to
+    // the Short's Shorts page. Leave it there instead of going forward again.
+    if (historyNavigation) return;
+    openInPage(watchUrl);
     return;
   }
   if (isRedirectLoop(watchUrl.searchParams.get("v"))) {
-    activateFallback();
+    markFallback();
+    openInPage(watchUrl);
     return;
   }
   window.location.replace(watchUrl.href);
@@ -445,7 +622,7 @@ function rewriteShortsLinks(root) {
 
 // 0. A Short that background.js let through because YouTube refused the normal
 // player for it.
-if (takeFallbackParam()) activateFallback();
+if (takeFallbackParam()) markFallback();
 
 // 1. Fallback redirect (runs as soon as the script is injected).
 handleRedirect(window.location.href);
@@ -455,8 +632,17 @@ handleRedirect(window.location.href);
 // (m.youtube.com doesn't) and its detail is undocumented, so the URL check in the
 // observer below is the backstop.
 document.addEventListener("yt-navigate-start", (e) => {
+  navigating = true;
   const url = e.detail?.url;
   if (typeof url === "string") handleRedirect(url);
+});
+// Fired when that navigation is done, and after the first page has loaded. The
+// in-page navigation waits for it.
+document.addEventListener("yt-navigate-finish", onNavigateFinish);
+// The back and forward buttons. This listener runs before YouTube's own, so the
+// flag is set before YouTube starts the navigation.
+window.addEventListener("popstate", () => {
+  historyNavigation = true;
 });
 
 // 3. Proactively rewrite Shorts links in the DOM so new tabs and copied links get
