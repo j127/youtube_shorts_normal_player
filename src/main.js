@@ -422,6 +422,69 @@ let inPageCheck = null;
 let lastInPage = null;
 // Videos that YouTube kept on the Shorts player on this page, so they aren't tried again.
 const failedInPage = new Set();
+// The waits above that are running (see visibleTimeout): { fn, ms, id }.
+const visibleTimers = new Set();
+
+/**
+ * @returns {boolean} True if the tab isn't showing, like a tab opened in the background.
+ */
+function isPageHidden() {
+  return document.visibilityState === "hidden";
+}
+
+/**
+ * Start a visible timer's setTimeout, unless it's running or the tab is hidden.
+ * @param {{ fn: () => void, ms: number, id: number|null }} timer
+ */
+function startVisibleTimer(timer) {
+  if (timer.id !== null || isPageHidden()) return;
+  timer.id = setTimeout(() => {
+    timer.id = null;
+    visibleTimers.delete(timer);
+    timer.fn();
+  }, timer.ms);
+}
+
+/**
+ * Like setTimeout, but only counts while the tab is showing: it waits for a hidden
+ * tab to show, and starts over each time the tab shows again. The in-page
+ * navigation's waits use it. In December 2026 a Firefox user (issue #105) found that
+ * Shorts opened in a new tab stayed in the Shorts player, and that reloading the tab
+ * fixed it. Firefox doesn't start YouTube's app in a tab opened in the background
+ * until the user switches to it, so the waits ran out before the app could start.
+ * @param {() => void} fn
+ * @param {number} ms
+ * @returns {{ fn: () => void, ms: number, id: number|null }} For clearVisibleTimeout.
+ */
+function visibleTimeout(fn, ms) {
+  const timer = { fn, ms, id: null };
+  visibleTimers.add(timer);
+  startVisibleTimer(timer);
+  return timer;
+}
+
+/**
+ * @param {{ id: number|null }} timer - From visibleTimeout.
+ */
+function clearVisibleTimeout(timer) {
+  visibleTimers.delete(timer);
+  if (timer.id !== null) clearTimeout(timer.id);
+  timer.id = null;
+}
+
+/**
+ * The tab was hidden or shown: stop the visible timers, or start them over.
+ */
+function onVisibilityChange() {
+  for (const timer of visibleTimers) {
+    if (isPageHidden()) {
+      if (timer.id !== null) clearTimeout(timer.id);
+      timer.id = null;
+    } else {
+      startVisibleTimer(timer);
+    }
+  }
+}
 
 /**
  * Run fn once the page is parsed. This script runs before that.
@@ -454,16 +517,16 @@ function isAppIdle(app) {
  * @param {string} videoId - The Short that fn opens.
  * @param {() => void} fn
  * @param {() => void} onTimeout - Called instead if the app isn't ready within
- *   APP_READY_TIMEOUT_MS.
+ *   APP_READY_TIMEOUT_MS, counted while the tab is showing.
  */
 function whenAppIdle(app, videoId, fn, onTimeout) {
-  if (pendingInPage) clearTimeout(pendingInPage.timer);
+  if (pendingInPage) clearVisibleTimeout(pendingInPage.timer);
   pendingInPage = null;
   if (isAppIdle(app)) {
     fn();
     return;
   }
-  const timer = setTimeout(() => {
+  const timer = visibleTimeout(() => {
     pendingInPage = null;
     onTimeout();
   }, APP_READY_TIMEOUT_MS);
@@ -477,7 +540,7 @@ function runPendingInPage() {
   if (!pendingInPage || !isAppIdle(pendingInPage.app)) return;
   const { run, timer } = pendingInPage;
   pendingInPage = null;
-  clearTimeout(timer);
+  clearVisibleTimeout(timer);
   run();
 }
 
@@ -498,7 +561,7 @@ function checkInPage(timedOut) {
   if (!inPageCheck) return;
   const { videoId, fail, timer } = inPageCheck;
   if (isWatching(videoId)) {
-    clearTimeout(timer);
+    clearVisibleTimeout(timer);
     inPageCheck = null;
     lastInPage = { videoId, at: Date.now() };
     // Opening this Short again later on this page should work the same way.
@@ -521,7 +584,7 @@ function checkInPage(timedOut) {
  * @param {Element} app - The page's <ytd-app> or <ytm-app>.
  * @param {URL} watchUrl - The Short's /watch URL.
  * @param {() => void} fail - Called if the page isn't the normal player for the
- *   Short within IN_PAGE_TIMEOUT_MS.
+ *   Short within IN_PAGE_TIMEOUT_MS, counted while the tab is showing.
  */
 function navigateInPage(app, watchUrl, fail) {
   const videoId = watchUrl.searchParams.get("v");
@@ -543,11 +606,11 @@ function navigateInPage(app, watchUrl, fail) {
   // copied into the page. Chrome copies event details between them by itself.
   if (typeof cloneInto === "function") detail = cloneInto(detail, window);
 
-  if (inPageCheck) clearTimeout(inPageCheck.timer);
+  if (inPageCheck) clearVisibleTimeout(inPageCheck.timer);
   inPageCheck = {
     videoId,
     fail,
-    timer: setTimeout(() => checkInPage(true), IN_PAGE_TIMEOUT_MS),
+    timer: visibleTimeout(() => checkInPage(true), IN_PAGE_TIMEOUT_MS),
     started: false,
     late: false,
   };
@@ -664,7 +727,7 @@ function onNavigateStart(url) {
     pendingInPage &&
     (historyNavigation || shortsId !== pendingInPage.videoId)
   ) {
-    clearTimeout(pendingInPage.timer);
+    clearVisibleTimeout(pendingInPage.timer);
     pendingInPage = null;
     // So opening that Short again isn't skipped as already handled.
     lastTarget = null;
@@ -673,7 +736,7 @@ function onNavigateStart(url) {
   if (watchId === inPageCheck.videoId && !historyNavigation) {
     inPageCheck.started = true;
   } else if (historyNavigation || shortsId !== inPageCheck.videoId) {
-    clearTimeout(inPageCheck.timer);
+    clearVisibleTimeout(inPageCheck.timer);
     inPageCheck = null;
     lastTarget = null;
   }
@@ -820,6 +883,9 @@ window.addEventListener("state-navigatestart", (e) =>
 );
 window.addEventListener("state-navigateend", onNavigateFinish);
 window.addEventListener("load", onPageLoad);
+// A tab opened in the background was shown, or the user switched away. The in-page
+// navigation's waits only count while the tab is showing.
+document.addEventListener("visibilitychange", onVisibilityChange);
 // The back and forward buttons. This listener runs before YouTube's own, so the
 // flag is set before YouTube starts the navigation.
 window.addEventListener("popstate", () => {
