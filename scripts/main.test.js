@@ -236,6 +236,24 @@ function anchor(href) {
   };
 }
 
+// Storage for a tab where main.js already reloaded these Shorts once, because
+// their in-page navigation failed. On the next page, a failure shows the notice.
+function reloadedTab(...videoIds) {
+  const storage = createStorage();
+  for (const id of videoIds) {
+    const url = `https://www.youtube.com/shorts/${id}?ysnp_fallback=1`;
+    const page = loadContentScript(url, {
+      storage,
+      app: createApp(),
+      readyState: "complete",
+    });
+    page.fire("yt-navigate-finish");
+    page.runTimers(8000);
+    expect(page.replaced).toEqual([url]);
+  }
+  return storage;
+}
+
 describe("getShortsVideoId", () => {
   const { context } = loadContentScript(HOME);
 
@@ -632,10 +650,16 @@ describe("in-page navigation to the normal player (bounced tabs)", () => {
       .filter((e) => e.type === "yt-navigate")
       .map((e) => e.detail.endpoint.watchEndpoint.videoId);
 
-  // A page that background.js let through, after YouTube's app has started.
+  // A page that background.js let through, after YouTube's app has started. It's
+  // the page after main.js reloaded the Short once, so a failure shows the notice.
+  // "automatic reload" below covers the first try.
   function landed(options = {}) {
     const app = createApp();
-    const page = loadContentScript(LET_THROUGH, { app, ...options });
+    const page = loadContentScript(LET_THROUGH, {
+      app,
+      storage: reloadedTab("abc123"),
+      ...options,
+    });
     page.domReady();
     page.fire("yt-navigate-finish");
     return { app, page };
@@ -690,7 +714,10 @@ describe("in-page navigation to the normal player (bounced tabs)", () => {
 
   test("shows the notice if YouTube's app never starts", () => {
     const app = createApp();
-    const page = loadContentScript(LET_THROUGH, { app });
+    const page = loadContentScript(LET_THROUGH, {
+      app,
+      storage: reloadedTab("abc123"),
+    });
     page.domReady();
     expect(page.waiting).toEqual([10000]);
     page.runTimers(10000);
@@ -991,10 +1018,15 @@ describe("in-page navigation on m.youtube.com (bounced tabs)", () => {
       .map((e) => e.detail.endpoint.watchEndpoint.videoId);
 
   // A page that background.js let through, after m.youtube.com's app has started
-  // and the page has loaded.
+  // and the page has loaded. Like the desktop one, it's the page after main.js
+  // reloaded the Short once.
   function landed(options = {}) {
     const app = createApp("ytm-app");
-    const page = loadContentScript(LET_THROUGH, { app, ...options });
+    const page = loadContentScript(LET_THROUGH, {
+      app,
+      storage: reloadedTab("abc123"),
+      ...options,
+    });
     page.domReady();
     page.fireWindow("state-navigateend", { href: "/shorts/abc123" });
     page.load();
@@ -1055,7 +1087,10 @@ describe("in-page navigation on m.youtube.com (bounced tabs)", () => {
 
   test("shows the notice if the page doesn't load in time", () => {
     const app = createApp("ytm-app");
-    const page = loadContentScript(LET_THROUGH, { app });
+    const page = loadContentScript(LET_THROUGH, {
+      app,
+      storage: reloadedTab("abc123"),
+    });
     page.domReady();
     page.fireWindow("state-navigateend", { href: "/shorts/abc123" });
     expect(page.waiting).toEqual([10000]);
@@ -1158,6 +1193,161 @@ describe("in-page navigation on m.youtube.com (bounced tabs)", () => {
     page.fireWindow("state-navigatestart", null);
     expect(page.waiting).toEqual([8000]);
     expect(page.replaced).toEqual([]);
+  });
+});
+
+describe("automatic reload after a failed in-page navigation", () => {
+  const LET_THROUGH = "https://www.youtube.com/shorts/abc123?ysnp_fallback=1";
+  const opened = (app) =>
+    app.dispatched
+      .filter((e) => e.type === "yt-navigate")
+      .map((e) => e.detail.endpoint.watchEndpoint.videoId);
+
+  // The first page background.js let through in a tab, after YouTube's app has
+  // started. Its in-page navigation is already running.
+  function firstTry(storage = createStorage(), href = LET_THROUGH) {
+    const app = createApp();
+    const page = loadContentScript(href, { app, storage });
+    page.domReady();
+    page.fire("yt-navigate-finish");
+    return { app, page, storage };
+  }
+
+  test("reloads the Short instead of showing the notice", () => {
+    const { page } = firstTry();
+    page.runTimers(8000);
+    expect(page.replaced).toEqual([LET_THROUGH]);
+    expect(page.notice).toBeNull();
+  });
+
+  test("shows the notice if the reloaded page fails too", () => {
+    const first = firstTry();
+    first.page.runTimers(8000);
+    const { page } = firstTry(first.storage);
+    page.runTimers(8000);
+    expect(page.replaced).toEqual([]);
+    expect(page.notice).not.toBeNull();
+  });
+
+  test("opens the Short in the normal player from the reloaded page", () => {
+    const first = firstTry();
+    first.page.runTimers(8000);
+    const { app, page } = firstTry(first.storage);
+    expect(opened(app)).toEqual(["abc123"]);
+    page.setUrl("/watch?v=abc123");
+    page.fire("yt-navigate-finish");
+    page.runTimers();
+    expect(page.replaced).toEqual([]);
+    expect(page.notice).toBeNull();
+  });
+
+  test("reloads if YouTube's app never starts", () => {
+    const app = createApp();
+    const page = loadContentScript(LET_THROUGH, { app });
+    page.domReady();
+    page.runTimers(10000);
+    expect(app.dispatched).toEqual([]);
+    expect(page.replaced).toEqual([LET_THROUGH]);
+    expect(page.notice).toBeNull();
+  });
+
+  test("reloads if YouTube sends the Short back right after it opened", () => {
+    const { page } = firstTry();
+    page.setUrl("/watch?v=abc123");
+    page.fire("yt-navigate-finish");
+    page.tick(3000);
+    page.fire("yt-navigate-start", { url: "/shorts/abc123" });
+    page.setUrl("/shorts/abc123");
+    page.fire("yt-navigate-finish");
+    expect(page.replaced).toEqual([LET_THROUGH]);
+    expect(page.notice).toBeNull();
+  });
+
+  test("reloads on m.youtube.com too", () => {
+    const app = createApp("ytm-app");
+    const href = "https://m.youtube.com/shorts/abc123?ysnp_fallback=1";
+    const page = loadContentScript(href, { app, readyState: "complete" });
+    page.fireWindow("state-navigateend", { href: "/shorts/abc123" });
+    page.runTimers(8000);
+    expect(page.replaced).toEqual([href]);
+    expect(page.notice).toBeNull();
+  });
+
+  test("doesn't keep the page's other query parameters", () => {
+    const { page } = firstTry(
+      createStorage(),
+      "https://www.youtube.com/shorts/abc123?feature=share&ysnp_fallback=1"
+    );
+    page.runTimers(8000);
+    expect(page.replaced).toEqual([LET_THROUGH]);
+  });
+
+  test("doesn't reload without <ytd-app> or <ytm-app>", () => {
+    const page = loadContentScript(LET_THROUGH, { readyState: "complete" });
+    expect(page.replaced).toEqual([]);
+    expect(page.notice).not.toBeNull();
+  });
+
+  test("reloads each Short once", () => {
+    const first = firstTry();
+    first.page.runTimers(8000);
+    const { page, storage } = firstTry(first.storage);
+    page.setUrl("/watch?v=abc123");
+    page.fire("yt-navigate-finish");
+
+    // Another Short in the tab fails.
+    page.fire("yt-navigate-start", { url: "/shorts/xyz789" });
+    page.setUrl("/shorts/xyz789");
+    page.fire("yt-navigate-finish");
+    page.runTimers(8000);
+    expect(page.replaced).toEqual([
+      "https://www.youtube.com/shorts/xyz789?ysnp_fallback=1",
+    ]);
+
+    // And the first one, in a later page of the tab, doesn't reload again.
+    const later = firstTry(storage);
+    later.page.runTimers(8000);
+    expect(later.page.replaced).toEqual([]);
+    expect(later.page.notice).not.toBeNull();
+  });
+
+  test("doesn't reload when storage is blocked", () => {
+    const blocked = {
+      getItem() {
+        throw new Error("blocked");
+      },
+      setItem() {
+        throw new Error("blocked");
+      },
+    };
+    const { page } = firstTry(blocked);
+    page.runTimers(8000);
+    expect(page.replaced).toEqual([]);
+    expect(page.notice).not.toBeNull();
+  });
+
+  test("ignores a damaged list of reloaded Shorts", () => {
+    const storage = createStorage();
+    storage.setItem("youtubeShortsNormalPlayer:reloaded", "{not json");
+    const { page } = firstTry(storage);
+    page.runTimers(8000);
+    expect(page.replaced).toEqual([LET_THROUGH]);
+  });
+
+  test("remembers only the last 50 reloaded Shorts", () => {
+    const storage = createStorage();
+    const others = Array.from({ length: 50 }, (_, i) => `other${i}`);
+    storage.setItem(
+      "youtubeShortsNormalPlayer:reloaded",
+      JSON.stringify(others)
+    );
+    firstTry(storage).page.runTimers(8000);
+    const ids = JSON.parse(
+      storage.getItem("youtubeShortsNormalPlayer:reloaded")
+    );
+    expect(ids).toHaveLength(50);
+    expect(ids[0]).toBe("other1");
+    expect(ids.at(-1)).toBe("abc123");
   });
 });
 
