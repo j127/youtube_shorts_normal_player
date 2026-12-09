@@ -377,10 +377,11 @@ function renderFallbackNotice() {
 // asks its API for the video instead (POST /youtubei/v1/get_watch), and in December
 // 2026 that didn't redirect, so a Short that YouTube bounces still opened in the
 // normal player that way. This fires YouTube's own navigation event on <ytd-app>,
-// the desktop site's app element. m.youtube.com has no <ytd-app>, and YouTube could
-// start redirecting in its API too, so the Shorts player and notice stay as the
-// backup. Only bounced tabs use this: elsewhere a full page load is simpler and
-// doesn't depend on YouTube's internals.
+// the desktop site's app element. m.youtube.com has no <ytd-app>: its app element is
+// <ytm-app>, and its navigation event is "navigate" on the window, which asks the
+// same API. YouTube could start redirecting in its API too, so the Shorts player and
+// notice stay as the backup. Only bounced tabs use this: elsewhere a full page load
+// is simpler and doesn't depend on YouTube's internals.
 // How long YouTube gets to open the normal player after the event.
 const IN_PAGE_TIMEOUT_MS = 8000;
 // How long to wait for YouTube's app to finish starting up.
@@ -391,15 +392,22 @@ const APP_READY_TIMEOUT_MS = 10000;
 const IN_PAGE_BOUNCE_MS = 10000;
 // YouTube's ID for the watch page, which its own watch links carry.
 const WATCH_ROOT_VE = 3832;
+// m.youtube.com's app element.
+const MOBILE_APP = "ytm-app";
 
 // YouTube's app has finished a navigation on this page, so it can take ours.
 let appReady = false;
+// The page has finished loading (the window's load event). m.youtube.com's app
+// loads the code that asks the API for a video after it starts. Until then its
+// navigation loads /watch?pbj=1 instead, which YouTube redirects to /shorts/ too, so
+// on m.youtube.com the in-page navigation also waits for this.
+let pageLoaded = document.readyState === "complete";
 // A YouTube navigation is running. Ours waits for it to finish.
 let navigating = false;
 // The current navigation came from the back or forward button. Cleared once its
 // yt-navigate-start has been handled, or at yt-navigate-finish.
 let historyNavigation = false;
-// An in-page navigation waiting for YouTube's app: { videoId, run, timer }.
+// An in-page navigation waiting for YouTube's app: { app, videoId, run, timer }.
 let pendingInPage = null;
 // The in-page navigation being checked: { videoId, fail, timer, started, late }.
 // started: YouTube began opening the normal player for it. late: the check timed
@@ -423,18 +431,30 @@ function afterParse(fn) {
 }
 
 /**
- * Run fn when YouTube's app can take a navigation: once a navigation of its own
- * has finished on this page, and not while one is running. A newer call replaces
- * a waiting one.
+ * @param {Element} app - The page's <ytd-app> or <ytm-app>.
+ * @returns {boolean} True if YouTube's app can take a navigation now: a navigation
+ *   of its own has finished on this page, none is running, and on m.youtube.com the
+ *   page has loaded.
+ */
+function isAppIdle(app) {
+  return (
+    appReady && !navigating && (app.localName !== MOBILE_APP || pageLoaded)
+  );
+}
+
+/**
+ * Run fn when YouTube's app can take a navigation (see isAppIdle). A newer call
+ * replaces a waiting one.
+ * @param {Element} app - The page's <ytd-app> or <ytm-app>.
  * @param {string} videoId - The Short that fn opens.
  * @param {() => void} fn
  * @param {() => void} onTimeout - Called instead if the app isn't ready within
  *   APP_READY_TIMEOUT_MS.
  */
-function whenAppIdle(videoId, fn, onTimeout) {
+function whenAppIdle(app, videoId, fn, onTimeout) {
   if (pendingInPage) clearTimeout(pendingInPage.timer);
   pendingInPage = null;
-  if (appReady && !navigating) {
+  if (isAppIdle(app)) {
     fn();
     return;
   }
@@ -442,7 +462,18 @@ function whenAppIdle(videoId, fn, onTimeout) {
     pendingInPage = null;
     onTimeout();
   }, APP_READY_TIMEOUT_MS);
-  pendingInPage = { videoId, run: fn, timer };
+  pendingInPage = { app, videoId, run: fn, timer };
+}
+
+/**
+ * Run the waiting in-page navigation, if there is one and YouTube's app can take it.
+ */
+function runPendingInPage() {
+  if (!pendingInPage || !isAppIdle(pendingInPage.app)) return;
+  const { run, timer } = pendingInPage;
+  pendingInPage = null;
+  clearTimeout(timer);
+  run();
 }
 
 /**
@@ -482,25 +513,27 @@ function checkInPage(timedOut) {
 /**
  * Ask YouTube's app to open the Short in the normal player, the way a click on a
  * video does.
- * @param {Element} app - The page's <ytd-app>.
+ * @param {Element} app - The page's <ytd-app> or <ytm-app>.
  * @param {URL} watchUrl - The Short's /watch URL.
  * @param {() => void} fail - Called if the page isn't the normal player for the
  *   Short within IN_PAGE_TIMEOUT_MS.
  */
 function navigateInPage(app, watchUrl, fail) {
   const videoId = watchUrl.searchParams.get("v");
-  let detail = {
-    endpoint: {
-      commandMetadata: {
-        webCommandMetadata: {
-          url: watchUrl.pathname + watchUrl.search,
-          webPageType: "WEB_PAGE_TYPE_WATCH",
-          rootVe: WATCH_ROOT_VE,
-        },
+  const url = watchUrl.pathname + watchUrl.search;
+  const endpoint = {
+    commandMetadata: {
+      webCommandMetadata: {
+        url,
+        webPageType: "WEB_PAGE_TYPE_WATCH",
+        rootVe: WATCH_ROOT_VE,
       },
-      watchEndpoint: { videoId },
     },
+    watchEndpoint: { videoId },
   };
+  const mobile = app.localName === MOBILE_APP;
+  // m.youtube.com's "navigate" event also needs the URL.
+  let detail = mobile ? { href: url, endpoint } : { endpoint };
   // Firefox: the page can only read an object from a content script once it's
   // copied into the page. Chrome copies event details between them by itself.
   if (typeof cloneInto === "function") detail = cloneInto(detail, window);
@@ -513,15 +546,19 @@ function navigateInPage(app, watchUrl, fail) {
     started: false,
     late: false,
   };
-  app.dispatchEvent(
-    new CustomEvent("yt-navigate", { detail, bubbles: true, composed: true })
-  );
+  if (mobile) {
+    window.dispatchEvent(new CustomEvent("navigate", { detail }));
+  } else {
+    app.dispatchEvent(
+      new CustomEvent("yt-navigate", { detail, bubbles: true, composed: true })
+    );
+  }
 }
 
 /**
  * Open a Short in the normal player with an in-page navigation, in a tab where
  * YouTube redirects full page loads of /watch to /shorts/. Shows the notice if
- * that fails, or if the page has no <ytd-app> to navigate with (m.youtube.com).
+ * that fails, or if the page has no <ytd-app> or <ytm-app> to navigate with.
  * @param {URL} watchUrl - The Short's /watch URL.
  */
 function openInPage(watchUrl) {
@@ -546,12 +583,12 @@ function openInPage(watchUrl) {
     return;
   }
   afterParse(() => {
-    const app = document.querySelector("ytd-app");
+    const app = document.querySelector(`ytd-app, ${MOBILE_APP}`);
     if (!app) {
       fail();
       return;
     }
-    whenAppIdle(videoId, () => navigateInPage(app, watchUrl, fail), fail);
+    whenAppIdle(app, videoId, () => navigateInPage(app, watchUrl, fail), fail);
   });
 }
 
@@ -594,20 +631,25 @@ function onNavigateStart(url) {
 }
 
 /**
- * yt-navigate-finish: YouTube's app finished a navigation, so a waiting in-page
- * navigation can go, and a running one can be checked.
+ * yt-navigate-finish (state-navigateend on m.youtube.com): YouTube's app finished a
+ * navigation, so a waiting in-page navigation can go, and a running one can be
+ * checked.
  */
 function onNavigateFinish() {
   appReady = true;
   navigating = false;
   historyNavigation = false;
   checkInPage(Boolean(inPageCheck && inPageCheck.late));
-  if (pendingInPage) {
-    const { run, timer } = pendingInPage;
-    pendingInPage = null;
-    clearTimeout(timer);
-    run();
-  }
+  runPendingInPage();
+}
+
+/**
+ * The window's load event. On m.youtube.com a waiting in-page navigation may have
+ * been waiting for it.
+ */
+function onPageLoad() {
+  pageLoaded = true;
+  runPendingInPage();
 }
 
 // The last URL handleRedirect decided on. One navigation can trigger several
@@ -695,13 +737,14 @@ if (takeFallbackParam()) markFallback();
 // 1. Fallback redirect (runs as soon as the script is injected).
 handleRedirect(window.location.href);
 
-// 2. Listen for YouTube internal navigation. This event is fired by YouTube's own
-// framework before the next page starts loading. Only the desktop site fires it
-// (m.youtube.com doesn't) and its detail is undocumented, so the URL check in the
-// observer below is the backstop.
-document.addEventListener("yt-navigate-start", (e) => {
+/**
+ * YouTube's app started a navigation (yt-navigate-start, or state-navigatestart on
+ * m.youtube.com).
+ * @param {unknown} url - Where it's navigating to, from the event's detail. Not a
+ *   string if the detail couldn't be read.
+ */
+function navigateStarted(url) {
   navigating = true;
-  const url = e.detail?.url;
   if (typeof url !== "string") return;
   onNavigateStart(url);
   handleRedirect(url);
@@ -709,10 +752,25 @@ document.addEventListener("yt-navigate-start", (e) => {
   // flag now rather than at yt-navigate-finish, so a click right after it (which
   // cuts that navigation short) isn't taken for the back button too.
   historyNavigation = false;
-});
+}
+
+// 2. Listen for YouTube internal navigation. This event is fired by YouTube's own
+// framework before the next page starts loading. Only the desktop site fires it
+// (m.youtube.com doesn't) and its detail is undocumented, so the URL check in the
+// observer below is the backstop.
+document.addEventListener("yt-navigate-start", (e) =>
+  navigateStarted(e.detail?.url)
+);
 // Fired when that navigation is done, and after the first page has loaded. The
 // in-page navigation waits for it.
 document.addEventListener("yt-navigate-finish", onNavigateFinish);
+// m.youtube.com fires these on the window instead (in December 2026), with the URL
+// in detail.href. The desktop site doesn't fire them.
+window.addEventListener("state-navigatestart", (e) =>
+  navigateStarted(e.detail?.href)
+);
+window.addEventListener("state-navigateend", onNavigateFinish);
+window.addEventListener("load", onPageLoad);
 // The back and forward buttons. This listener runs before YouTube's own, so the
 // flag is set before YouTube starts the navigation.
 window.addEventListener("popstate", () => {
