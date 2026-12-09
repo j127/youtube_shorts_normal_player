@@ -54,17 +54,21 @@ function descendants(el) {
   return kids.flatMap((kid) => [kid, ...descendants(kid)]);
 }
 
-// A stand-in for YouTube's <ytd-app>, which records the events dispatched on it.
-function createApp() {
+// A stand-in for YouTube's app element, which records the events dispatched on
+// it: <ytd-app> on the desktop site, or <ytm-app> on m.youtube.com.
+function createApp(localName = "ytd-app") {
   const dispatched = [];
-  return { dispatched, dispatchEvent: (event) => dispatched.push(event) };
+  return {
+    localName,
+    dispatched,
+    dispatchEvent: (event) => dispatched.push(event),
+  };
 }
 
 // Just enough of window and document for main.js's top-level code. Records
 // every location.replace() and exposes the listeners it registers. Pass `app`
-// (from createApp) for the desktop site's <ytd-app>; without it the page is
-// like m.youtube.com, which has none. Date.now() reads a clock that only moves
-// with tick().
+// (from createApp) for YouTube's app element; without it the page has none.
+// Date.now() reads a clock that only moves with tick().
 function loadContentScript(
   href,
   {
@@ -89,6 +93,8 @@ function loadContentScript(
   const timers = [];
   const body = createElement("body");
   let onMutations = null;
+  // Events main.js dispatched on the window.
+  const windowEvents = [];
 
   const context = {
     URL,
@@ -123,13 +129,18 @@ function loadContentScript(
     navigator: { userAgent },
     browser: extensionApi,
     addEventListener: addListener("window"),
+    dispatchEvent: (event) => windowEvents.push(event),
     document: {
       nodeType: 9,
       readyState,
       documentElement: {},
       body,
       addEventListener: addListener("document"),
-      querySelector: (selector) => (selector === "ytd-app" ? app : null),
+      // Handles a selector list like "ytd-app, ytm-app".
+      querySelector: (selector) =>
+        app && selector.split(",").some((s) => s.trim() === app.localName)
+          ? app
+          : null,
       querySelectorAll: () => [],
       createElement,
       getElementById: (id) =>
@@ -160,6 +171,7 @@ function loadContentScript(
   return {
     context,
     replaced,
+    windowEvents,
     timers,
     runTimers,
     // The delays of the timers that are still waiting.
@@ -180,10 +192,17 @@ function loadContentScript(
     // Move the clock that Date.now() reads.
     tick: (ms) => (clock += ms),
     fire: (type, detail) => callListeners("document", type, { detail }),
+    // An event fired on the window, like m.youtube.com's state-navigatestart.
+    fireWindow: (type, detail) => callListeners("window", type, { detail }),
     // Like a browser, readyState changes before DOMContentLoaded fires.
     domReady: () => {
       context.document.readyState = "interactive";
       callListeners("document", "DOMContentLoaded", {});
+    },
+    // The window's load event, after everything on the page has loaded.
+    load: () => {
+      context.document.readyState = "complete";
+      callListeners("window", "load", {});
     },
     pageshow: (persisted) => callListeners("window", "pageshow", { persisted }),
     // The back or forward button, inside YouTube's app.
@@ -679,7 +698,7 @@ describe("in-page navigation to the normal player (bounced tabs)", () => {
     expect(page.notice).not.toBeNull();
   });
 
-  test("shows the notice right away without <ytd-app> (m.youtube.com)", () => {
+  test("shows the notice right away without <ytd-app> or <ytm-app>", () => {
     const page = loadContentScript(LET_THROUGH, { readyState: "complete" });
     expect(page.notice).not.toBeNull();
     expect(page.waiting).toEqual([30000]);
@@ -951,6 +970,194 @@ describe("in-page navigation to the normal player (bounced tabs)", () => {
       "https://www.youtube.com/watch?v=abc123",
       "https://www.youtube.com/watch?v=xyz789",
     ]);
+  });
+
+  test("doesn't wait for the page to load on the desktop site", () => {
+    const app = createApp();
+    const page = loadContentScript(LET_THROUGH, { app });
+    page.domReady();
+    page.fire("yt-navigate-finish");
+    expect(page.context.document.readyState).toBe("interactive");
+    expect(opened(app)).toEqual(["abc123"]);
+  });
+});
+
+describe("in-page navigation on m.youtube.com (bounced tabs)", () => {
+  const LET_THROUGH = "https://m.youtube.com/shorts/abc123?ysnp_fallback=1";
+  // The videos main.js asked m.youtube.com's app to open, in order.
+  const opened = (page) =>
+    page.windowEvents
+      .filter((e) => e.type === "navigate")
+      .map((e) => e.detail.endpoint.watchEndpoint.videoId);
+
+  // A page that background.js let through, after m.youtube.com's app has started
+  // and the page has loaded.
+  function landed(options = {}) {
+    const app = createApp("ytm-app");
+    const page = loadContentScript(LET_THROUGH, { app, ...options });
+    page.domReady();
+    page.fireWindow("state-navigateend", { href: "/shorts/abc123" });
+    page.load();
+    return { app, page };
+  }
+
+  test("opens a Short that background.js let through in the normal player", () => {
+    const { app, page } = landed();
+    expect(page.replaced).toEqual([]);
+    expect(app.dispatched).toEqual([]);
+    expect(page.windowEvents).toHaveLength(1);
+    const [event] = page.windowEvents;
+    expect(event.type).toBe("navigate");
+    expect(event.detail).toEqual({
+      href: "/watch?v=abc123",
+      endpoint: {
+        commandMetadata: {
+          webCommandMetadata: {
+            url: "/watch?v=abc123",
+            webPageType: "WEB_PAGE_TYPE_WATCH",
+            rootVe: 3832,
+          },
+        },
+        watchEndpoint: { videoId: "abc123" },
+      },
+    });
+  });
+
+  test("waits for the page to load after YouTube's app has started", () => {
+    const app = createApp("ytm-app");
+    const page = loadContentScript(LET_THROUGH, { app });
+    page.domReady();
+    page.fireWindow("state-navigateend", { href: "/shorts/abc123" });
+    expect(opened(page)).toEqual([]);
+    page.load();
+    expect(opened(page)).toEqual(["abc123"]);
+  });
+
+  test("waits for YouTube's app to start after the page has loaded", () => {
+    const app = createApp("ytm-app");
+    const page = loadContentScript(LET_THROUGH, { app });
+    page.domReady();
+    page.load();
+    expect(opened(page)).toEqual([]);
+    page.fireWindow("state-navigateend", { href: "/shorts/abc123" });
+    expect(opened(page)).toEqual(["abc123"]);
+  });
+
+  test("doesn't wait for a load event if the page had already loaded", () => {
+    const app = createApp("ytm-app");
+    const page = loadContentScript(LET_THROUGH, {
+      app,
+      readyState: "complete",
+    });
+    page.fireWindow("state-navigateend", { href: "/shorts/abc123" });
+    expect(opened(page)).toEqual(["abc123"]);
+  });
+
+  test("shows the notice if the page doesn't load in time", () => {
+    const app = createApp("ytm-app");
+    const page = loadContentScript(LET_THROUGH, { app });
+    page.domReady();
+    page.fireWindow("state-navigateend", { href: "/shorts/abc123" });
+    expect(page.waiting).toEqual([10000]);
+    page.runTimers(10000);
+    expect(opened(page)).toEqual([]);
+    expect(page.notice).not.toBeNull();
+  });
+
+  test("doesn't show the notice when the normal player opens", () => {
+    const { page } = landed();
+    page.fireWindow("state-navigatestart", { href: "/watch?v=abc123" });
+    page.setUrl("/watch?v=abc123");
+    page.fireWindow("state-navigateend", { href: "/watch?v=abc123" });
+    expect(page.waiting).toEqual([]);
+    page.runTimers();
+    expect(page.notice).toBeNull();
+  });
+
+  test("shows the notice if YouTube keeps the Short on the Shorts player", () => {
+    const { page } = landed();
+    expect(page.waiting).toEqual([8000]);
+    page.runTimers(8000);
+    expect(page.notice).not.toBeNull();
+  });
+
+  test("opens later Shorts in the tab once YouTube's navigation finishes", () => {
+    const { page } = landed();
+    page.setUrl("/watch?v=abc123");
+    page.fireWindow("state-navigateend", { href: "/watch?v=abc123" });
+
+    page.fireWindow("state-navigatestart", { href: "/shorts/xyz789" });
+    expect(opened(page)).toEqual(["abc123"]);
+    page.setUrl("/shorts/xyz789");
+    page.fireWindow("state-navigateend", { href: "/shorts/xyz789" });
+    expect(opened(page)).toEqual(["abc123", "xyz789"]);
+    expect(page.replaced).toEqual([]);
+  });
+
+  test("stops checking when the user goes somewhere else first", () => {
+    const { page } = landed();
+    page.fireWindow("state-navigatestart", { href: "/watch?v=other11" });
+    page.setUrl("/watch?v=other11");
+    page.fireWindow("state-navigateend", { href: "/watch?v=other11" });
+    expect(page.waiting).toEqual([]);
+    expect(page.notice).toBeNull();
+  });
+
+  test("leaves a Short reached with the back button on the Shorts player", () => {
+    const { page } = landed();
+    page.setUrl("/watch?v=abc123");
+    page.fireWindow("state-navigateend", { href: "/watch?v=abc123" });
+
+    page.popstate("/shorts/abc123");
+    page.fireWindow("state-navigatestart", { href: "/shorts/abc123" });
+    page.mutate();
+    page.fireWindow("state-navigateend", { href: "/shorts/abc123" });
+    page.mutate();
+    expect(opened(page)).toEqual(["abc123"]);
+    expect(page.replaced).toEqual([]);
+    expect(page.notice).toBeNull();
+
+    // A Short opened afterwards is handled again.
+    page.fireWindow("state-navigatestart", { href: "/shorts/xyz789" });
+    page.fireWindow("state-navigateend", { href: "/shorts/xyz789" });
+    expect(opened(page)).toEqual(["abc123", "xyz789"]);
+  });
+
+  test("copies the event detail into the page in Firefox", () => {
+    const clones = [];
+    const { page } = landed({
+      cloneInto: (obj, scope) => {
+        clones.push({ obj, scope });
+        return { cloned: obj };
+      },
+    });
+    expect(clones).toHaveLength(1);
+    expect(clones[0].scope).toBe(vm.runInContext("window", page.context));
+    expect(clones[0].obj.href).toBe("/watch?v=abc123");
+    expect(page.windowEvents[0].detail).toEqual({ cloned: clones[0].obj });
+  });
+
+  test("isn't used in tabs where the normal player works", () => {
+    const app = createApp("ytm-app");
+    const page = loadContentScript("https://m.youtube.com/shorts/abc123", {
+      app,
+    });
+    page.domReady();
+    page.load();
+    // m.youtube.com's navigation event redirects as early as yt-navigate-start.
+    page.fireWindow("state-navigatestart", { href: "/shorts/xyz789" });
+    expect(page.windowEvents).toEqual([]);
+    expect(page.replaced).toEqual([
+      "https://m.youtube.com/watch?v=abc123",
+      "https://m.youtube.com/watch?v=xyz789",
+    ]);
+  });
+
+  test("ignores a state-navigatestart whose detail can't be read", () => {
+    const { page } = landed();
+    page.fireWindow("state-navigatestart", null);
+    expect(page.waiting).toEqual([8000]);
+    expect(page.replaced).toEqual([]);
   });
 });
 
