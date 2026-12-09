@@ -394,6 +394,11 @@ const IN_PAGE_BOUNCE_MS = 10000;
 const WATCH_ROOT_VE = 3832;
 // m.youtube.com's app element.
 const MOBILE_APP = "ytm-app";
+// The Shorts that were already reloaded once in this tab after the in-page
+// navigation failed (see reloadOnce): a JSON array of video IDs.
+const RELOADED_KEY = "youtubeShortsNormalPlayer:reloaded";
+// How many of them to remember. An older one may be reloaded again, which is harmless.
+const RELOADED_MAX = 50;
 
 // YouTube's app has finished a navigation on this page, so it can take ours.
 let appReady = false;
@@ -556,9 +561,48 @@ function navigateInPage(app, watchUrl, fail) {
 }
 
 /**
+ * @returns {string[]} The Shorts already reloaded once in this tab.
+ */
+function readReloaded() {
+  try {
+    const ids = JSON.parse(readSession(RELOADED_KEY) ?? "[]");
+    return Array.isArray(ids) ? ids : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Load the Short's page again, once per Short per tab, so the in-page navigation
+ * gets another try. In December 2026 a signed-in user (issue #99) found that it
+ * sometimes failed, leaving the Shorts page without its buttons as if YouTube's app
+ * had stopped partway, and that reloading the page fixed it. The page comes back
+ * with FALLBACK_PARAM, which the allow rule lets through, so the tab stays marked.
+ * @param {string} videoId
+ * @returns {boolean} True if the page is reloading. False if this Short was
+ *   reloaded once already, or if sessionStorage is blocked: without it the next
+ *   page couldn't tell, and could reload forever.
+ */
+function reloadOnce(videoId) {
+  const ids = readReloaded();
+  if (ids.includes(videoId)) return false;
+  writeSession(
+    RELOADED_KEY,
+    JSON.stringify([...ids, videoId].slice(-RELOADED_MAX))
+  );
+  if (!readReloaded().includes(videoId)) return false;
+  const url = new URL(`/shorts/${videoId}`, window.location.origin);
+  url.searchParams.set(FALLBACK_PARAM, "1");
+  window.location.replace(url.href);
+  return true;
+}
+
+/**
  * Open a Short in the normal player with an in-page navigation, in a tab where
- * YouTube redirects full page loads of /watch to /shorts/. Shows the notice if
- * that fails, or if the page has no <ytd-app> or <ytm-app> to navigate with.
+ * YouTube redirects full page loads of /watch to /shorts/. If that fails, reloads
+ * the page to try again, once per Short per tab, and after that shows the notice.
+ * Shows the notice right away if the page has no <ytd-app> or <ytm-app> to
+ * navigate with.
  * @param {URL} watchUrl - The Short's /watch URL.
  */
 function openInPage(watchUrl) {
@@ -567,9 +611,13 @@ function openInPage(watchUrl) {
     showFallbackNotice();
     return;
   }
-  const fail = () => {
+  // YouTube kept the Short on the Shorts player, so don't try it again on this page.
+  const giveUp = () => {
     failedInPage.add(videoId);
     showFallbackNotice();
+  };
+  const fail = () => {
+    if (!reloadOnce(videoId)) giveUp();
   };
   // YouTube sent the Short back to the Shorts player right after it opened in the
   // normal player, so opening it again would only start that over.
@@ -585,7 +633,8 @@ function openInPage(watchUrl) {
   afterParse(() => {
     const app = document.querySelector(`ytd-app, ${MOBILE_APP}`);
     if (!app) {
-      fail();
+      // A reload wouldn't give the page an app to navigate with.
+      giveUp();
       return;
     }
     whenAppIdle(app, videoId, () => navigateInPage(app, watchUrl, fail), fail);
