@@ -79,6 +79,8 @@ function loadContentScript(
     app = null,
     cloneInto = undefined,
     now = 1_000_000,
+    // "hidden" for a tab opened in the background.
+    visibilityState = "visible",
   } = {}
 ) {
   let current = new URL(href);
@@ -133,6 +135,7 @@ function loadContentScript(
     document: {
       nodeType: 9,
       readyState,
+      visibilityState,
       documentElement: {},
       body,
       addEventListener: addListener("document"),
@@ -205,6 +208,11 @@ function loadContentScript(
       callListeners("window", "load", {});
     },
     pageshow: (persisted) => callListeners("window", "pageshow", { persisted }),
+    // The user switched to the tab ("visible") or away from it ("hidden").
+    setVisibility: (state) => {
+      context.document.visibilityState = state;
+      callListeners("document", "visibilitychange", {});
+    },
     // The back or forward button, inside YouTube's app.
     popstate: (next) => {
       current = new URL(next, current);
@@ -1348,6 +1356,116 @@ describe("automatic reload after a failed in-page navigation", () => {
     expect(ids).toHaveLength(50);
     expect(ids[0]).toBe("other1");
     expect(ids.at(-1)).toBe("abc123");
+  });
+});
+
+describe("in-page navigation in a tab opened in the background", () => {
+  const LET_THROUGH = "https://www.youtube.com/shorts/abc123?ysnp_fallback=1";
+  const opened = (app) =>
+    app.dispatched
+      .filter((e) => e.type === "yt-navigate")
+      .map((e) => e.detail.endpoint.watchEndpoint.videoId);
+
+  // The first page background.js let through in a tab that isn't showing. Firefox
+  // doesn't start YouTube's app there until the user switches to the tab.
+  function backgroundTab(href = LET_THROUGH, app = createApp()) {
+    const page = loadContentScript(href, { app, visibilityState: "hidden" });
+    page.domReady();
+    return { app, page };
+  }
+
+  test("doesn't count the wait for YouTube's app while the tab is hidden", () => {
+    const { app, page } = backgroundTab();
+    expect(page.waiting).toEqual([]);
+    page.runTimers();
+    expect(page.replaced).toEqual([]);
+    expect(page.notice).toBeNull();
+
+    page.setVisibility("visible");
+    expect(page.waiting).toEqual([10000]);
+    page.fire("yt-navigate-finish");
+    expect(opened(app)).toEqual(["abc123"]);
+    page.setUrl("/watch?v=abc123");
+    page.fire("yt-navigate-finish");
+    expect(page.waiting).toEqual([]);
+    expect(page.replaced).toEqual([]);
+    expect(page.notice).toBeNull();
+  });
+
+  test("reloads only once the tab has been showing for the whole wait", () => {
+    const { page } = backgroundTab();
+    page.setVisibility("visible");
+    page.runTimers(10000);
+    expect(page.replaced).toEqual([LET_THROUGH]);
+  });
+
+  test("starts the wait over when the user comes back to the tab", () => {
+    const app = createApp();
+    const page = loadContentScript(LET_THROUGH, { app });
+    page.domReady();
+    expect(page.waiting).toEqual([10000]);
+    page.setVisibility("hidden");
+    expect(page.waiting).toEqual([]);
+    page.setVisibility("visible");
+    expect(page.waiting).toEqual([10000]);
+    page.setVisibility("visible");
+    expect(page.waiting).toEqual([10000]);
+  });
+
+  test("doesn't count the check while the tab is hidden", () => {
+    const app = createApp();
+    const page = loadContentScript(LET_THROUGH, { app });
+    page.domReady();
+    page.fire("yt-navigate-finish");
+    expect(opened(app)).toEqual(["abc123"]);
+    expect(page.waiting).toEqual([8000]);
+    page.setVisibility("hidden");
+    page.runTimers();
+    expect(page.replaced).toEqual([]);
+    expect(page.notice).toBeNull();
+
+    page.setVisibility("visible");
+    expect(page.waiting).toEqual([8000]);
+    page.setUrl("/watch?v=abc123");
+    page.fire("yt-navigate-finish");
+    expect(page.waiting).toEqual([]);
+    expect(page.notice).toBeNull();
+  });
+
+  test("opens the Short while the tab is hidden if YouTube's app has started", () => {
+    const { app, page } = backgroundTab();
+    page.fire("yt-navigate-finish");
+    expect(opened(app)).toEqual(["abc123"]);
+    page.setUrl("/watch?v=abc123");
+    page.fire("yt-navigate-finish");
+    page.setVisibility("visible");
+    expect(page.waiting).toEqual([]);
+    expect(page.notice).toBeNull();
+  });
+
+  test("forgets a wait that YouTube's navigation elsewhere dropped", () => {
+    const { page } = backgroundTab();
+    page.fire("yt-navigate-start", { url: "/watch?v=other1" });
+    page.setVisibility("visible");
+    expect(page.waiting).toEqual([]);
+  });
+
+  test("works the same on m.youtube.com", () => {
+    const app = createApp("ytm-app");
+    const { page } = backgroundTab(
+      "https://m.youtube.com/shorts/abc123?ysnp_fallback=1",
+      app
+    );
+    page.fireWindow("state-navigateend");
+    expect(page.waiting).toEqual([]);
+    page.runTimers();
+    expect(page.replaced).toEqual([]);
+
+    page.setVisibility("visible");
+    expect(page.waiting).toEqual([10000]);
+    page.load();
+    expect(page.windowEvents.map((e) => e.type)).toEqual(["navigate"]);
+    expect(page.waiting).toEqual([8000]);
   });
 });
 
