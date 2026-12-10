@@ -30,6 +30,56 @@
         content: "⚠ ";
         color: light-dark(#9a6700, #d29922);
       }
+      .switch {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        margin: 0 0 8px;
+        cursor: pointer;
+      }
+      .switch input {
+        appearance: none;
+        flex: none;
+        position: relative;
+        width: 34px;
+        height: 20px;
+        margin: 0;
+        border-radius: 10px;
+        background: light-dark(#8c959f, #6e7681);
+        cursor: pointer;
+        transition: background-color 0.15s;
+      }
+      .switch input::before {
+        content: "";
+        position: absolute;
+        top: 2px;
+        left: 2px;
+        width: 16px;
+        height: 16px;
+        border-radius: 50%;
+        background: #fff;
+        transition: transform 0.15s;
+      }
+      .switch input:checked {
+        background: light-dark(#0969da, #2f81f7);
+      }
+      .switch input:checked::before {
+        transform: translateX(14px);
+      }
+      .switch input:focus-visible {
+        outline: 2px solid light-dark(#0969da, #2f81f7);
+        outline-offset: 2px;
+      }
+      .switch input:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      #shortcut {
+        margin: 0 0 10px;
+        font-size: 12px;
+        opacity: 0.8;
+      }
       button {
         width: 100%;
         padding: 6px;
@@ -47,7 +97,12 @@
   </head>
   <body>
     <h1>YouTube Shorts Normal Player</h1>
+    <label class="switch">
+      <span>Open Shorts in the normal player</span>
+      <input id="enabled" type="checkbox" role="switch" checked disabled />
+    </label>
     <p id="status" role="status">Checking access to YouTube…</p>
+    <p id="shortcut" hidden></p>
     <button id="grant" type="button" hidden>Allow on YouTube</button>
     <footer>
       <span id="version"></span>

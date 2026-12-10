@@ -505,6 +505,11 @@ function onVisibilityChange() {
       startVisibleTimer(timer);
     }
   }
+  // The switch was turned on while the tab was hidden.
+  if (switchWhenShown && !isPageHidden()) {
+    switchWhenShown = false;
+    redirectIfOnShorts();
+  }
 }
 
 /**
@@ -843,6 +848,7 @@ let lastTarget = null;
  * @param {string} target - The URL being opened, absolute or relative (e.g., "/shorts/12345")
  */
 function handleRedirect(target) {
+  if (!enabled || switchWhenShown) return;
   const watchUrl = toWatchUrl(target);
   if (!watchUrl || watchUrl.href === lastTarget) return;
   lastTarget = watchUrl.href;
@@ -891,10 +897,11 @@ function rewriteAnchor(a) {
 
   // Preserve the original relative/absolute form to match YouTube's own markup.
   const isAbsolute = /^https?:\/\//i.test(href);
-  a.setAttribute(
-    "href",
-    isAbsolute ? url.href : url.pathname + url.search + url.hash
-  );
+  const rewritten = isAbsolute
+    ? url.href
+    : url.pathname + url.search + url.hash;
+  a.setAttribute("href", rewritten);
+  rewrittenLinks.set(a, { original: href, rewritten });
 }
 
 /**
@@ -911,12 +918,135 @@ function rewriteShortsLinks(root) {
   }
 }
 
-// 0. A Short that background.js let through because YouTube refused the normal
-// player for it.
-if (takeFallbackParam()) markFallback();
+// The on/off switch (issue #116). The toolbar popup and a keyboard shortcut set
+// it, through background.js, which also turns rules.json off. While it's off,
+// Shorts open in the Shorts player: nothing here redirects or rewrites links.
+// Must match ENABLED_KEY in background.js and popup.js.
+const ENABLED_KEY = "enabled";
 
-// 1. Fallback redirect (runs as soon as the script is injected).
-handleRedirect(window.location.href);
+// Whether the switch is on. null until it's been read from storage, and treated
+// as off until then, so a Short isn't redirected before the setting is known.
+let enabled = null;
+// The switch was turned on while the tab was hidden. The tab's Short opens in the
+// normal player once the tab shows, so a tab in the background doesn't start
+// playing a video by itself.
+let switchWhenShown = false;
+// The links that rewriteAnchor changed: anchor -> { original, rewritten } hrefs,
+// so turning the switch off can put them back.
+const rewrittenLinks = new WeakMap();
+
+/**
+ * Put back the Shorts links that rewriteAnchor changed, unless YouTube has since
+ * given the anchor another link (it reuses anchors).
+ */
+function restoreShortsLinks() {
+  for (const a of document.querySelectorAll('a[href*="/watch"]')) {
+    const link = rewrittenLinks.get(a);
+    if (!link) continue;
+    rewrittenLinks.delete(a);
+    if (a.getAttribute("href") === link.rewritten) {
+      a.setAttribute("href", link.original);
+    }
+  }
+}
+
+/**
+ * Drop a waiting in-page navigation and stop checking a running one, so neither
+ * opens the normal player or shows the notice.
+ */
+function cancelInPage() {
+  if (pendingInPage) clearVisibleTimeout(pendingInPage.timer);
+  pendingInPage = null;
+  if (inPageCheck) clearVisibleTimeout(inPageCheck.timer);
+  inPageCheck = null;
+}
+
+/**
+ * Follow the switch.
+ * @param {boolean} value - True if Shorts should open in the normal player.
+ */
+function setEnabled(value) {
+  if (value === enabled) return;
+  const firstRead = enabled === null;
+  enabled = value;
+  if (!enabled) {
+    switchWhenShown = false;
+    cancelInPage();
+    restoreShortsLinks();
+    return;
+  }
+  // So the page's Short isn't skipped as already handled.
+  lastTarget = null;
+
+  // 0. A Short that background.js let through because YouTube refused the normal
+  // player for it.
+  if (takeFallbackParam()) markFallback();
+
+  // 1. Fallback redirect (runs as soon as the switch has been read, right after
+  // the script is injected). When the user turns the switch on later, the Short
+  // they're watching opens in the normal player at once, or when its tab shows.
+  if (firstRead || !isPageHidden()) {
+    handleRedirect(window.location.href);
+  } else {
+    switchWhenShown = true;
+  }
+
+  // Sweep anything already present when the script runs.
+  rewriteShortsLinks(document);
+}
+
+// How many changes to the switch have arrived, so a read can tell whether one
+// arrived while it waited.
+let switchChanges = 0;
+
+/**
+ * @returns {object|undefined} The extension's storage API. It needs the storage
+ *   permission.
+ */
+function extensionStorage() {
+  return (globalThis.browser ?? globalThis.chrome)?.storage;
+}
+
+/**
+ * Read the switch from storage and follow it. Without the storage API, the switch
+ * counts as on, and this runs synchronously.
+ * @param {() => void} [then] - Called once the switch has been followed.
+ */
+function readSwitch(then = () => {}) {
+  const storage = extensionStorage();
+  if (!storage?.local) {
+    setEnabled(true);
+    then();
+    return;
+  }
+  const changesBefore = switchChanges;
+  storage.local.get(ENABLED_KEY).then(
+    (items) => {
+      // A change that arrived while this waited is newer, so it wins.
+      if (switchChanges === changesBefore) {
+        setEnabled(items[ENABLED_KEY] !== false);
+      }
+      then();
+    },
+    () => {
+      if (enabled === null) setEnabled(true);
+      then();
+    }
+  );
+}
+
+/**
+ * Read the switch, and follow its changes.
+ */
+function watchSwitch() {
+  extensionStorage()?.onChanged?.addListener((changes, area) => {
+    if (area === "local" && ENABLED_KEY in changes) {
+      switchChanges++;
+      setEnabled(changes[ENABLED_KEY].newValue !== false);
+    }
+  });
+  readSwitch();
+}
 
 /**
  * YouTube's app started a navigation (yt-navigate-start, or state-navigatestart on
@@ -968,6 +1098,9 @@ window.addEventListener("popstate", () => {
 // A rewritten href no longer contains "/shorts/", so the attribute mutation it
 // triggers is rejected by rewriteAnchor's cheap check -- no infinite loop.
 const observer = new MutationObserver((mutations) => {
+  // The switch is off, or hasn't been read yet. Turning it on sweeps the page.
+  if (!enabled) return;
+
   // Opening a Short always changes the DOM, so this also catches navigations that
   // fire no YouTube event (m.youtube.com, or a detail we couldn't read).
   redirectIfOnShorts();
@@ -988,14 +1121,16 @@ observer.observe(document.documentElement, {
   attributeFilter: ["href"],
 });
 
-// Sweep anything already present when the script runs.
-rewriteShortsLinks(document);
-
 // 4. A page restored from the back/forward cache isn't loaded again, so neither the
 // DNR rule nor the check above sees it. It also keeps its old lastTarget, which
 // would block clicking the same Short again.
+// The switch may have changed while the page was in the cache, so read it again
+// first.
 window.addEventListener("pageshow", (e) => {
   if (!e.persisted) return;
   lastTarget = null;
-  redirectIfOnShorts();
+  readSwitch(redirectIfOnShorts);
 });
+
+// 5. Read the switch. Steps 0 and 1 and the sweep in setEnabled run once it's on.
+watchSwitch();

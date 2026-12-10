@@ -13,7 +13,11 @@ const ALLOWS = RULES.filter((r) => r.action.type === "allow");
 // enough of an extension API for its top-level listener registration.
 function bounceRule(videoId) {
   const noop = { addListener() {} };
-  const context = { URL, browser: { webRequest: { onHeadersReceived: noop } } };
+  const browser = {
+    webRequest: { onHeadersReceived: noop },
+    runtime: { onStartup: noop, onInstalled: noop, onMessage: noop },
+  };
+  const context = { URL, browser };
   vm.createContext(context);
   vm.runInContext(read("src/background.js"), context);
   return context.bounceRule(videoId);

@@ -81,6 +81,8 @@ function loadContentScript(
     now = 1_000_000,
     // "hidden" for a tab opened in the background.
     visibilityState = "visible",
+    // The anchors on the page, which document.querySelectorAll() returns.
+    links = [],
   } = {}
 ) {
   let current = new URL(href);
@@ -144,7 +146,7 @@ function loadContentScript(
         app && selector.split(",").some((s) => s.trim() === app.localName)
           ? app
           : null,
-      querySelectorAll: () => [],
+      querySelectorAll: () => links,
       createElement,
       getElementById: (id) =>
         descendants(body).find((el) => el.id === id) ?? null,
@@ -1793,5 +1795,282 @@ describe("describeBrowser", () => {
     [undefined, "Unknown browser"],
   ])("%p -> %p", (userAgent, expected) => {
     expect(context.describeBrowser(userAgent)).toBe(expected);
+  });
+});
+
+// Let pending promise callbacks run.
+const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+// An extension API with storage.local holding the on/off switch, and its
+// onChanged event. value is the stored setting; undefined stores nothing.
+function createSwitch(value) {
+  let stored = value === undefined ? {} : { enabled: value };
+  const listeners = [];
+  let gate = null;
+  let fail = false;
+  const api = {
+    runtime: { getManifest: () => ({ version: "1.7.0" }) },
+    storage: {
+      local: {
+        // Answers with what was stored when it was called.
+        get: async () => {
+          const items = { ...stored };
+          if (gate) await gate.promise;
+          if (fail) throw new Error("storage is broken");
+          return items;
+        },
+      },
+      onChanged: { addListener: (fn) => listeners.push(fn) },
+    },
+  };
+  const event = (changes, area = "local") => {
+    for (const fn of listeners) fn(changes, area);
+  };
+  return {
+    api,
+    event,
+    // The user flips the switch: storage changes, and every tab hears of it.
+    set: (next) => {
+      const oldValue = stored.enabled;
+      stored = { enabled: next };
+      event({ enabled: { oldValue, newValue: next } });
+    },
+    // Storage changes without telling the page, like for a page that was in the
+    // back/forward cache.
+    store: (next) => (stored = { enabled: next }),
+    // Make reads wait until release().
+    hold: () => (gate = Promise.withResolvers()),
+    release: () => gate.resolve(),
+    failReads: () => (fail = true),
+  };
+}
+
+describe("the on/off switch", () => {
+  const SHORT = "https://www.youtube.com/shorts/abc123";
+  const WATCH = "https://www.youtube.com/watch?v=abc123";
+  const FALLBACK = `${SHORT}?ysnp_fallback=1`;
+
+  test("waits for the switch before redirecting a Short", async () => {
+    const sw = createSwitch();
+    sw.hold();
+    const page = loadContentScript(SHORT, { extensionApi: sw.api });
+    page.mutate();
+    expect(page.replaced).toEqual([]);
+    sw.release();
+    await settle();
+    expect(page.replaced).toEqual([WATCH]);
+  });
+
+  test("counts as on if it can't be read", async () => {
+    const sw = createSwitch(false);
+    sw.failReads();
+    const page = loadContentScript(SHORT, { extensionApi: sw.api });
+    await settle();
+    expect(page.replaced).toEqual([WATCH]);
+  });
+
+  test("while it's off, Shorts stay in the Shorts player", async () => {
+    const sw = createSwitch(false);
+    const page = loadContentScript(SHORT, { extensionApi: sw.api });
+    await settle();
+    page.mutate();
+    page.fire("yt-navigate-start", { url: "/shorts/def456" });
+    page.fireWindow("state-navigatestart", { href: "/shorts/def456" });
+    expect(page.replaced).toEqual([]);
+  });
+
+  test("while it's off, links aren't rewritten", async () => {
+    const onPage = anchor("/shorts/abc123");
+    const added = anchor("/shorts/def456");
+    const sw = createSwitch(false);
+    const page = loadContentScript(HOME, {
+      extensionApi: sw.api,
+      links: [onPage],
+    });
+    await settle();
+    page.mutate([
+      { type: "childList", addedNodes: [added] },
+      { type: "attributes", target: onPage },
+    ]);
+    expect(onPage.getAttribute("href")).toBe("/shorts/abc123");
+    expect(added.getAttribute("href")).toBe("/shorts/def456");
+  });
+
+  test("while it's off, a Short that YouTube bounced is left alone", async () => {
+    const app = createApp();
+    const sw = createSwitch(false);
+    const page = loadContentScript(FALLBACK, {
+      extensionApi: sw.api,
+      app,
+      readyState: "complete",
+    });
+    await settle();
+    page.fire("yt-navigate-finish");
+    expect(page.href).toBe(FALLBACK);
+    expect(app.dispatched).toEqual([]);
+  });
+
+  test("turning it on opens the Short in the normal player", async () => {
+    const link = anchor("/shorts/def456");
+    const sw = createSwitch(false);
+    const page = loadContentScript(SHORT, {
+      extensionApi: sw.api,
+      links: [link],
+    });
+    await settle();
+    sw.set(true);
+    expect(page.replaced).toEqual([WATCH]);
+    expect(link.getAttribute("href")).toBe("/watch?v=def456");
+  });
+
+  test("turning it on in a hidden tab waits until the tab shows", async () => {
+    const sw = createSwitch(false);
+    const page = loadContentScript(SHORT, {
+      extensionApi: sw.api,
+      visibilityState: "hidden",
+    });
+    await settle();
+    sw.set(true);
+    page.mutate();
+    page.fire("yt-navigate-start", { url: "/shorts/abc123" });
+    expect(page.replaced).toEqual([]);
+    page.setVisibility("visible");
+    expect(page.replaced).toEqual([WATCH]);
+  });
+
+  test("turning it off in a hidden tab before it shows cancels that", async () => {
+    const sw = createSwitch(false);
+    const page = loadContentScript(SHORT, {
+      extensionApi: sw.api,
+      visibilityState: "hidden",
+    });
+    await settle();
+    sw.set(true);
+    sw.set(false);
+    page.setVisibility("visible");
+    expect(page.replaced).toEqual([]);
+  });
+
+  test("a tab opened in the background still redirects when it loads", async () => {
+    const sw = createSwitch(true);
+    const page = loadContentScript(SHORT, {
+      extensionApi: sw.api,
+      visibilityState: "hidden",
+    });
+    await settle();
+    expect(page.replaced).toEqual([WATCH]);
+  });
+
+  test("turning it on again opens the same Short again", async () => {
+    const sw = createSwitch(true);
+    const page = loadContentScript(SHORT, { extensionApi: sw.api });
+    await settle();
+    expect(page.replaced).toEqual([WATCH]);
+    page.tick(60000);
+    sw.set(false);
+    sw.set(true);
+    expect(page.replaced).toEqual([WATCH, WATCH]);
+  });
+
+  test("turning it off puts back the links it rewrote", async () => {
+    const relative = anchor("/shorts/abc123");
+    const absolute = anchor("https://www.youtube.com/shorts/def456?si=x");
+    const reused = anchor("/shorts/ghi789");
+    const sw = createSwitch(true);
+    const page = loadContentScript(HOME, {
+      extensionApi: sw.api,
+      links: [relative, absolute, reused],
+    });
+    await settle();
+    expect(relative.getAttribute("href")).toBe("/watch?v=abc123");
+    expect(absolute.getAttribute("href")).toBe(
+      "https://www.youtube.com/watch?si=x&v=def456"
+    );
+    // YouTube reuses anchors for other videos.
+    reused.setAttribute("href", "/watch?v=other");
+
+    sw.set(false);
+    expect(relative.getAttribute("href")).toBe("/shorts/abc123");
+    expect(absolute.getAttribute("href")).toBe(
+      "https://www.youtube.com/shorts/def456?si=x"
+    );
+    expect(reused.getAttribute("href")).toBe("/watch?v=other");
+
+    sw.set(true);
+    expect(relative.getAttribute("href")).toBe("/watch?v=abc123");
+    expect(page.replaced).toEqual([]);
+  });
+
+  test("turning it off drops a waiting in-page navigation", async () => {
+    const app = createApp();
+    const sw = createSwitch(true);
+    const page = loadContentScript(FALLBACK, {
+      extensionApi: sw.api,
+      app,
+      readyState: "complete",
+    });
+    await settle();
+    expect(page.waiting).toEqual([10000]);
+    sw.set(false);
+    expect(page.waiting).toEqual([]);
+    page.fire("yt-navigate-finish");
+    expect(app.dispatched).toEqual([]);
+    expect(page.notice).toBeNull();
+  });
+
+  test("turning it off stops checking a running in-page navigation", async () => {
+    const app = createApp();
+    const sw = createSwitch(true);
+    const page = loadContentScript(FALLBACK, {
+      extensionApi: sw.api,
+      app,
+      readyState: "complete",
+    });
+    await settle();
+    page.fire("yt-navigate-finish");
+    expect(app.dispatched).toHaveLength(1);
+    expect(page.waiting).toEqual([8000]);
+    sw.set(false);
+    expect(page.waiting).toEqual([]);
+    page.runTimers();
+    expect(page.replaced).toEqual([]);
+    expect(page.notice).toBeNull();
+  });
+
+  test("a change that arrives while it's read wins", async () => {
+    const sw = createSwitch(true);
+    sw.hold();
+    const page = loadContentScript(SHORT, { extensionApi: sw.api });
+    sw.set(false);
+    sw.release();
+    await settle();
+    expect(page.replaced).toEqual([]);
+  });
+
+  test("ignores other settings", async () => {
+    const sw = createSwitch(false);
+    const page = loadContentScript(SHORT, { extensionApi: sw.api });
+    await settle();
+    sw.event({ other: { newValue: true } });
+    sw.event({ enabled: { newValue: true } }, "sync");
+    expect(page.replaced).toEqual([]);
+  });
+
+  test("a page from the back/forward cache reads it again", async () => {
+    const sw = createSwitch(true);
+    const page = loadContentScript(SHORT, { extensionApi: sw.api });
+    await settle();
+    expect(page.replaced).toHaveLength(1);
+    page.tick(60000);
+
+    sw.store(false);
+    page.pageshow(true);
+    await settle();
+    expect(page.replaced).toHaveLength(1);
+
+    sw.store(true);
+    page.pageshow(true);
+    await settle();
+    expect(page.replaced).toEqual([WATCH, WATCH]);
   });
 });

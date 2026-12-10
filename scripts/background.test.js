@@ -10,20 +10,46 @@ const SOURCE = readFileSync(
   "utf8"
 );
 
+// The sender of a message from popup.html.
+const POPUP_SENDER = { url: "chrome-extension://abcdefgh/popup.html" };
+
+// Let pending promise callbacks run.
+const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
 // Load background.js with a stubbed extension API. Records the webRequest
-// listener and every updateSessionRules() call.
-function loadBackground({ namespace = "browser", failUpdates = false } = {}) {
+// listener, every updateSessionRules() call, and what the on/off switch changes.
+function loadBackground({
+  namespace = "browser",
+  failUpdates = false,
+  // What storage.local holds. The switch is on unless it says otherwise.
+  stored = {},
+  failStorage = false,
+  failRulesets = false,
+  // The session rules that are already there.
+  sessionRules = [],
+  // False for no commands API (Firefox for Android).
+  commands = true,
+} = {}) {
   const updates = [];
+  const rulesets = [];
+  const badges = [];
   const warnings = [];
+  const listeners = {};
   let listener = null;
   let filter = null;
   let extraInfoSpec = null;
+  const event = (name) => ({ addListener: (fn) => (listeners[name] = fn) });
 
   const api = {
     declarativeNetRequest: {
       updateSessionRules: async (options) => {
         updates.push(options);
         if (failUpdates) throw new Error("rule limit reached");
+      },
+      getSessionRules: async () => sessionRules,
+      updateEnabledRulesets: async (options) => {
+        rulesets.push(options);
+        if (failRulesets) throw new Error("no such ruleset");
       },
     },
     webRequest: {
@@ -35,7 +61,27 @@ function loadBackground({ namespace = "browser", failUpdates = false } = {}) {
         },
       },
     },
+    storage: {
+      local: {
+        get: async (key) => {
+          if (failStorage) throw new Error("storage is broken");
+          return key in stored ? { [key]: stored[key] } : {};
+        },
+        set: async (items) => Object.assign(stored, items),
+      },
+    },
+    action: {
+      setBadgeText: async ({ text }) => badges.push({ text }),
+      setBadgeBackgroundColor: async ({ color }) => badges.push({ color }),
+    },
+    runtime: {
+      getURL: (path) => `chrome-extension://abcdefgh/${path}`,
+      onStartup: event("startup"),
+      onInstalled: event("installed"),
+      onMessage: event("message"),
+    },
   };
+  if (commands) api.commands = { onCommand: event("command") };
 
   const context = {
     URL,
@@ -47,10 +93,27 @@ function loadBackground({ namespace = "browser", failUpdates = false } = {}) {
 
   return {
     context,
+    stored,
     updates,
+    rulesets,
+    badges,
     warnings,
+    listeners,
     filter,
     extraInfoSpec,
+    // Send a message from the popup (or from a content script), and wait for
+    // the answer.
+    message: async (message, sender = POPUP_SENDER) => {
+      let response;
+      const async = listeners.message(message, sender, (r) => (response = r));
+      await settle();
+      return { async, response };
+    },
+    // Press the keyboard shortcut.
+    command: async (name) => {
+      listeners.command(name);
+      await settle();
+    },
     // Fire onHeadersReceived and wait for any rule update it starts.
     respond: async (details) => {
       listener({ type: "main_frame", ...details });
@@ -368,5 +431,189 @@ describe("onHeadersReceived listener", () => {
       "https://www.youtube.com/shorts/abc123"
     );
     expect(bg.updates).toHaveLength(1);
+  });
+});
+
+describe("the on/off switch", () => {
+  const read = (path) =>
+    readFileSync(join(import.meta.dir, "..", path), "utf8");
+  const constant = (source, name) =>
+    source.match(new RegExp(`const ${name} = "([^"]+)";`))?.[1];
+  const manifests = ["firefox", "chrome"].map((name) =>
+    JSON.parse(read(`manifests/${name}.json`))
+  );
+
+  test("uses the same storage key as main.js and popup.js", () => {
+    const key = constant(SOURCE, "ENABLED_KEY");
+    expect(key).toBe("enabled");
+    expect(constant(read("src/main.js"), "ENABLED_KEY")).toBe(key);
+    expect(constant(read("src/popup.js"), "ENABLED_KEY")).toBe(key);
+  });
+
+  test("uses the same message as popup.js", () => {
+    const type = constant(SOURCE, "SET_ENABLED_MESSAGE");
+    expect(type).toBeString();
+    expect(constant(read("src/popup.js"), "SET_ENABLED_MESSAGE")).toBe(type);
+  });
+
+  test("uses the manifests' ruleset and shortcut", () => {
+    const command = constant(SOURCE, "TOGGLE_COMMAND");
+    expect(constant(read("src/popup.js"), "TOGGLE_COMMAND")).toBe(command);
+    for (const manifest of manifests) {
+      expect(
+        manifest.declarative_net_request.rule_resources.map((r) => r.id)
+      ).toEqual([constant(SOURCE, "RULESET_ID")]);
+      expect(Object.keys(manifest.commands)).toEqual([command]);
+    }
+  });
+
+  describe("readEnabled", () => {
+    test("is on when nothing is stored", async () => {
+      expect(await loadBackground().context.readEnabled()).toBe(true);
+    });
+
+    test("reads the stored value", async () => {
+      const bg = loadBackground({ stored: { enabled: false } });
+      expect(await bg.context.readEnabled()).toBe(false);
+    });
+
+    test("is on if storage can't be read", async () => {
+      const bg = loadBackground({ failStorage: true });
+      expect(await bg.context.readEnabled()).toBe(true);
+    });
+  });
+
+  describe("applyEnabled", () => {
+    test("turning it off turns off rules.json and removes the session rules", async () => {
+      const bg = loadBackground({ sessionRules: [{ id: 7 }, { id: 12 }] });
+      await bg.context.applyEnabled(false);
+      expect(bg.rulesets).toEqual([{ disableRulesetIds: ["shorts_redirect"] }]);
+      expect(bg.updates).toEqual([{ removeRuleIds: [7, 12] }]);
+      expect(bg.badges).toEqual([{ text: "OFF" }, { color: "#5f6368" }]);
+    });
+
+    test("doesn't update session rules if there are none", async () => {
+      const bg = loadBackground();
+      await bg.context.applyEnabled(false);
+      expect(bg.updates).toEqual([]);
+    });
+
+    test("turning it on turns on rules.json and clears the badge", async () => {
+      const bg = loadBackground({ sessionRules: [{ id: 7 }] });
+      await bg.context.applyEnabled(true);
+      expect(bg.rulesets).toEqual([{ enableRulesetIds: ["shorts_redirect"] }]);
+      expect(bg.updates).toEqual([]);
+      expect(bg.badges).toEqual([{ text: "" }]);
+    });
+
+    test("logs a failure and still does the rest", async () => {
+      const bg = loadBackground({
+        failRulesets: true,
+        sessionRules: [{ id: 7 }],
+      });
+      await bg.context.applyEnabled(false);
+      expect(bg.warnings).toHaveLength(1);
+      expect(bg.updates).toEqual([{ removeRuleIds: [7] }]);
+      expect(bg.badges[0]).toEqual({ text: "OFF" });
+    });
+  });
+
+  test.each(["startup", "installed"])(
+    "applies the stored setting on %p",
+    async (name) => {
+      const bg = loadBackground({ stored: { enabled: false } });
+      bg.listeners[name]({ reason: "update" });
+      await settle();
+      expect(bg.rulesets).toEqual([{ disableRulesetIds: ["shorts_redirect"] }]);
+      expect(bg.badges[0]).toEqual({ text: "OFF" });
+    }
+  );
+
+  test("the popup's message turns it off and on", async () => {
+    const bg = loadBackground();
+    const off = await bg.message({ type: "setEnabled", enabled: false });
+    expect(off).toEqual({ async: true, response: false });
+    expect(bg.stored).toEqual({ enabled: false });
+    expect(bg.rulesets.at(-1)).toEqual({
+      disableRulesetIds: ["shorts_redirect"],
+    });
+
+    const on = await bg.message({ type: "setEnabled", enabled: true });
+    expect(on.response).toBe(true);
+    expect(bg.stored).toEqual({ enabled: true });
+    expect(bg.rulesets.at(-1)).toEqual({
+      enableRulesetIds: ["shorts_redirect"],
+    });
+  });
+
+  test("answers null if the setting can't be stored", async () => {
+    const bg = loadBackground();
+    bg.context.browser.storage.local.set = () =>
+      Promise.reject(new Error("quota"));
+    const result = await bg.message({ type: "setEnabled", enabled: false });
+    expect(result).toEqual({ async: true, response: null });
+  });
+
+  test("takes the message from popup.html open in a tab", async () => {
+    const bg = loadBackground();
+    const sender = { ...POPUP_SENDER, tab: { id: 3 } };
+    const result = await bg.message(
+      { type: "setEnabled", enabled: false },
+      sender
+    );
+    expect(result.response).toBe(false);
+    expect(bg.stored).toEqual({ enabled: false });
+  });
+
+  test.each([
+    [
+      "a content script",
+      { type: "setEnabled", enabled: false },
+      { tab: { id: 3 }, url: "https://www.youtube.com/shorts/abc123" },
+    ],
+    ["a sender with no URL", { type: "setEnabled", enabled: false }, {}],
+    ["another message", { type: "other", enabled: false }, POPUP_SENDER],
+    [
+      "a value that isn't true or false",
+      { type: "setEnabled", enabled: 0 },
+      POPUP_SENDER,
+    ],
+    ["no message", undefined, POPUP_SENDER],
+  ])("ignores %s", async (_, message, sender) => {
+    const bg = loadBackground();
+    const result = await bg.message(message, sender);
+    expect(result.async).toBe(false);
+    expect(bg.stored).toEqual({});
+    expect(bg.rulesets).toEqual([]);
+  });
+
+  test("the keyboard shortcut flips it", async () => {
+    const bg = loadBackground();
+    await bg.command("toggle-enabled");
+    expect(bg.stored).toEqual({ enabled: false });
+    expect(bg.badges[0]).toEqual({ text: "OFF" });
+    await bg.command("toggle-enabled");
+    expect(bg.stored).toEqual({ enabled: true });
+  });
+
+  test("ignores other commands", async () => {
+    const bg = loadBackground();
+    await bg.command("something-else");
+    expect(bg.stored).toEqual({});
+  });
+
+  test("loads without a commands API (Firefox for Android)", () => {
+    expect(
+      loadBackground({ commands: false }).listeners.command
+    ).toBeUndefined();
+  });
+
+  test("adds no session rule while it's off", async () => {
+    const bg = loadBackground({ stored: { enabled: false } });
+    await bg.redirect(
+      "https://www.youtube.com/watch?v=abc123",
+      "https://www.youtube.com/shorts/abc123"
+    );
+    expect(bg.updates).toEqual([]);
   });
 });
