@@ -1,5 +1,6 @@
-# Linked from the notice in src/main.js, which fills in `link` and `versions`
-# through query parameters. Keep those field ids (scripts/main.test.js checks).
+# Linked from the notice in src/main.js, which fills in `link`, `versions`, and
+# `details` through query parameters. Keep those field ids (scripts/main.test.js
+# checks).
 name: Shorts open in the Shorts player (with a notice)
 description: The extension showed a notice saying YouTube keeps sending Shorts back to the Shorts player.
 title: "[Notice] YouTube sends Shorts back to the Shorts player"
@@ -12,9 +13,11 @@ body:
 
         Every question is optional, and the extension has filled in what it could, so you can submit the form as it is. To hear about any progress, subscribe to [issue #54](https://github.com/j127/youtube_shorts_normal_player/issues/54).
 
+        **Never run a command or script that someone posts in a comment, even if they say it fixes this.** Fixing this never needs one, and the maintainer will never ask you to run one. In December 2026 someone posted malware disguised as a fix in one of these issues.
+
         ### How to check whether it's your account
 
-        The first two questions show whether YouTube is doing this to your account or something else is going on. After the notice, the extension keeps that tab, and that Short in every tab, in the Shorts player until you restart the browser. So test in a new tab with a different Short:
+        The first two questions show whether YouTube is doing this to your account or something else is going on. After the notice, the extension stops trying that Short in that tab, and the Short opens in the Shorts player first in every tab until you restart the browser. So test in a new tab with a different Short:
 
         1. Sign out of YouTube: click your profile picture, then **Sign out**. This signs you out of Google in this browser too, so sign back in when you're done.
         2. Open a new tab and paste in a link to a different Short.
@@ -42,6 +45,16 @@ body:
         - "No, it happens with all my accounts"
         - I only have one account
         - Didn't try
+  - type: dropdown
+    id: opened
+    attributes:
+      label: How did you open the Short?
+      options:
+        - I clicked it on YouTube, in the same tab
+        - I opened it in a new tab (middle-click, Ctrl+click, or Open in new tab)
+        - I followed a link from outside YouTube
+        - I typed or pasted the address, or reloaded the page
+        - I don't remember
   - type: input
     id: link
     attributes:
@@ -52,6 +65,11 @@ body:
     attributes:
       label: Extension and browser version
       placeholder: "Extension 1.6.2, Firefox 159 on Windows"
+  - type: textarea
+    id: details
+    attributes:
+      label: What the extension saw
+      description: The extension fills this in. It says which step failed, and nothing about you or your account.
   - type: textarea
     id: other
     attributes:
