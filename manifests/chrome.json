@@ -8,10 +8,23 @@
     "default_title": "YouTube Shorts Normal Player",
     "default_popup": "popup.html"
   },
+  "commands": {
+    "toggle-enabled": {
+      "suggested_key": {
+        "default": "Alt+Shift+S",
+        "mac": "MacCtrl+Shift+S"
+      },
+      "description": "Turn opening Shorts in the normal player on or off"
+    }
+  },
   "background": {
     "service_worker": "background.js"
   },
-  "permissions": ["declarativeNetRequestWithHostAccess", "webRequest"],
+  "permissions": [
+    "declarativeNetRequestWithHostAccess",
+    "webRequest",
+    "storage"
+  ],
   "host_permissions": ["*://*.youtube.com/*"],
   "declarative_net_request": {
     "rule_resources": [

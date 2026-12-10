@@ -18,6 +18,7 @@ const SHARED_KEYS = [
   "description",
   "icons",
   "action",
+  "commands",
   "permissions",
   "host_permissions",
   "declarative_net_request",
@@ -55,6 +56,20 @@ describe("manifests", () => {
     // service worker.
     expect(FIREFOX.background).toEqual({ scripts: ["background.js"] });
     expect(CHROME.background).toEqual({ service_worker: "background.js" });
+  });
+
+  test("ask for storage, for the on/off switch", () => {
+    expect(CHROME.permissions).toContain("storage");
+  });
+
+  test("give the on/off switch a shortcut without Alt on a Mac", () => {
+    // Macs have no Alt key. In both browsers MacCtrl is the Control key.
+    const { suggested_key, description } = CHROME.commands["toggle-enabled"];
+    expect(suggested_key).toEqual({
+      default: "Alt+Shift+S",
+      mac: "MacCtrl+Shift+S",
+    });
+    expect(description).toBeString();
   });
 
   test("Firefox declares desktop and Android support", () => {

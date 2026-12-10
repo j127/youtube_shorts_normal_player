@@ -13,6 +13,8 @@
 // more round trips before it applies, which is well under its limit of 20.
 // Session rules are cleared when the browser restarts or the extension updates, so
 // the video gets another chance at the normal player then.
+//
+// The on/off switch is at the end of this file.
 
 const api = globalThis.browser ?? globalThis.chrome;
 
@@ -152,8 +154,119 @@ api.webRequest.onHeadersReceived.addListener(
   (details) => {
     const redirectUrl = getRedirectUrl(details);
     const videoId = redirectUrl && getBouncedVideoId(details.url, redirectUrl);
-    if (videoId) addBounceRule(videoId);
+    // While the switch is off, rules.json is off, so nothing loops. A rule added
+    // then would loop by itself, without rules.json's allow rule to stop it.
+    if (videoId) {
+      readEnabled().then((enabled) => {
+        if (enabled) addBounceRule(videoId);
+      });
+    }
   },
   { urls: ["*://*.youtube.com/watch*"], types: ["main_frame"] },
   ["responseHeaders"]
 );
+
+// The on/off switch (issue #116). The popup and a keyboard shortcut set it here.
+// While it's off, Shorts open in the Shorts player: rules.json is off, there are
+// no session rules, the toolbar button shows "OFF", and main.js does nothing.
+
+// The switch, in storage.local. A missing value means on. Must match ENABLED_KEY
+// in main.js and popup.js.
+const ENABLED_KEY = "enabled";
+// rules.json's ruleset ID, from declarative_net_request in manifests/*.json.
+const RULESET_ID = "shorts_redirect";
+// The keyboard shortcut's command, from commands in manifests/*.json.
+const TOGGLE_COMMAND = "toggle-enabled";
+// The message popup.js sends when the user flips the switch.
+const SET_ENABLED_MESSAGE = "setEnabled";
+// The badge on the toolbar button while the switch is off.
+const OFF_BADGE = { text: "OFF", color: "#5f6368" };
+
+/**
+ * @returns {Promise<boolean>} True if the switch is on. On if it can't be read.
+ */
+async function readEnabled() {
+  try {
+    const items = await api.storage.local.get(ENABLED_KEY);
+    return items[ENABLED_KEY] !== false;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Make the browser follow the switch: rules.json, the session rules, and the
+ * toolbar button's badge. main.js follows the stored value by itself.
+ * @param {boolean} enabled
+ */
+async function applyEnabled(enabled) {
+  const dnr = api.declarativeNetRequest;
+  try {
+    await dnr.updateEnabledRulesets(
+      enabled
+        ? { enableRulesetIds: [RULESET_ID] }
+        : { disableRulesetIds: [RULESET_ID] }
+    );
+  } catch (error) {
+    console.warn("Couldn't turn the Shorts redirect rules on or off:", error);
+  }
+  if (!enabled) {
+    // They need rules.json's allow rule to stop. YouTube's next bounce after the
+    // switch is back on adds them again, as after a browser restart.
+    try {
+      const ids = (await dnr.getSessionRules()).map((rule) => rule.id);
+      if (ids.length) await dnr.updateSessionRules({ removeRuleIds: ids });
+    } catch (error) {
+      console.warn("Couldn't remove the Shorts player fallback rules:", error);
+    }
+  }
+  try {
+    await api.action.setBadgeText({ text: enabled ? "" : OFF_BADGE.text });
+    if (!enabled) {
+      await api.action.setBadgeBackgroundColor({ color: OFF_BADGE.color });
+    }
+  } catch (error) {
+    console.warn("Couldn't update the toolbar button:", error);
+  }
+}
+
+/**
+ * Turn the switch on or off.
+ * @param {boolean} enabled
+ * @returns {Promise<boolean>} The new value.
+ */
+async function setEnabled(enabled) {
+  // Stored first, so the open YouTube tabs follow it at once.
+  await api.storage.local.set({ [ENABLED_KEY]: enabled });
+  await applyEnabled(enabled);
+  return enabled;
+}
+
+/**
+ * Apply the stored switch. Chrome turns rules.json back on when the extension
+ * updates, and the badge doesn't last past a browser restart.
+ */
+async function syncEnabled() {
+  await applyEnabled(await readEnabled());
+}
+
+api.runtime.onStartup.addListener(syncEnabled);
+api.runtime.onInstalled.addListener(syncEnabled);
+
+// The popup's switch. The popup sends a message rather than changing anything
+// itself, because a message wakes this script in both browsers.
+api.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  // Only from the extension's own pages. A content script's sender URL is the
+  // web page's.
+  const fromExtension = sender.url?.startsWith(api.runtime.getURL(""));
+  if (!fromExtension || message?.type !== SET_ENABLED_MESSAGE) return false;
+  if (typeof message.enabled !== "boolean") return false;
+  setEnabled(message.enabled).then(sendResponse, () => sendResponse(null));
+  // sendResponse is called later.
+  return true;
+});
+
+// The keyboard shortcut. Firefox for Android has no commands API.
+api.commands?.onCommand.addListener(async (command) => {
+  if (command === TOGGLE_COMMAND) await setEnabled(!(await readEnabled()));
+});
