@@ -107,8 +107,8 @@ const NOTICE_TIMEOUT_MS = 30000;
 const HELP_URL =
   "https://github.com/j127/youtube_shorts_normal_player#when-youtube-wont-allow-the-normal-player";
 // The owner wants every affected user to report it, to see how widespread it is.
-// The issue form's labels count the reports. Its `link` and `versions` field ids
-// must match the query parameters set in reportUrl().
+// The issue form's labels count the reports. Its `link`, `versions`, and `details`
+// field ids must match the query parameters set in reportUrl().
 const REPORT_URL =
   "https://github.com/j127/youtube_shorts_normal_player/issues/new";
 const REPORT_TEMPLATE = "shorts-player-notice.yaml";
@@ -250,6 +250,7 @@ function reportUrl() {
     template: REPORT_TEMPLATE,
     link: window.location.origin + window.location.pathname,
     versions: `Extension ${version}, ${describeBrowser(window.navigator?.userAgent)}`,
+    details: describeFailure(),
   });
   return `${REPORT_URL}?${params}`;
 }
@@ -399,6 +400,20 @@ const MOBILE_APP = "ytm-app";
 const RELOADED_KEY = "youtubeShortsNormalPlayer:reloaded";
 // How many of them to remember. An older one may be reloaded again, which is harmless.
 const RELOADED_MAX = 50;
+// The last Short whose in-page navigation waited while the tab was hidden (see
+// noteHiddenWait), so the page after a reload can tell the report form.
+const HIDDEN_WAIT_KEY = "youtubeShortsNormalPlayer:hiddenWait";
+// What the report form says about each way the in-page navigation can fail. The
+// reports didn't say which step failed, and most reporters didn't answer questions.
+const FAILURE_TEXT = {
+  "app-not-ready": `YouTube's page didn't finish starting within ${APP_READY_TIMEOUT_MS / 1000} seconds`,
+  "not-started": `YouTube didn't start opening the normal player within ${IN_PAGE_TIMEOUT_MS / 1000} seconds`,
+  "not-finished":
+    "YouTube started opening the normal player but ended up somewhere else",
+  "sent-back":
+    "YouTube sent the Short back to the Shorts player right after it opened in the normal player",
+  "no-app": "The page had no YouTube app to open the normal player with",
+};
 
 // YouTube's app has finished a navigation on this page, so it can take ours.
 let appReady = false;
@@ -424,6 +439,11 @@ let lastInPage = null;
 const failedInPage = new Set();
 // The waits above that are running (see visibleTimeout): { fn, ms, id }.
 const visibleTimers = new Set();
+// How the in-page navigation failed on this page, for the report form:
+// { reason, reloaded, hidden }, or null. reason is a key of FAILURE_TEXT.
+let failure = null;
+// In-memory copy of HIDDEN_WAIT_KEY, for when sessionStorage is blocked.
+let hiddenWaitId = null;
 
 /**
  * @returns {boolean} True if the tab isn't showing, like a tab opened in the background.
@@ -476,6 +496,7 @@ function clearVisibleTimeout(timer) {
  * The tab was hidden or shown: stop the visible timers, or start them over.
  */
 function onVisibilityChange() {
+  noteHiddenWait();
   for (const timer of visibleTimers) {
     if (isPageHidden()) {
       if (timer.id !== null) clearTimeout(timer.id);
@@ -484,6 +505,39 @@ function onVisibilityChange() {
       startVisibleTimer(timer);
     }
   }
+}
+
+/**
+ * If the tab is hidden while an in-page navigation waits, remember that Short for
+ * the report form.
+ */
+function noteHiddenWait() {
+  const videoId = inPageCheck?.videoId ?? pendingInPage?.videoId;
+  if (!videoId || !isPageHidden()) return;
+  hiddenWaitId = videoId;
+  writeSession(HIDDEN_WAIT_KEY, videoId);
+}
+
+/**
+ * @param {string} videoId
+ * @returns {boolean} True if an in-page navigation to videoId waited while the tab
+ *   was hidden, on this page or the one before a reload.
+ */
+function waitedHidden(videoId) {
+  return hiddenWaitId === videoId || readSession(HIDDEN_WAIT_KEY) === videoId;
+}
+
+/**
+ * @returns {string} What the extension saw, for the report form's details field.
+ *   Nothing about the user or their account.
+ */
+function describeFailure() {
+  const yesNo = (value) => (value ? "yes" : "no");
+  return [
+    `Failed: ${FAILURE_TEXT[failure?.reason] ?? "unknown"}`,
+    `Reloaded first: ${failure ? yesNo(failure.reloaded) : "unknown"}`,
+    `Waited in a background tab: ${failure ? yesNo(failure.hidden) : "unknown"}`,
+  ].join("\n");
 }
 
 /**
@@ -531,6 +585,7 @@ function whenAppIdle(app, videoId, fn, onTimeout) {
     onTimeout();
   }, APP_READY_TIMEOUT_MS);
   pendingInPage = { app, videoId, run: fn, timer };
+  noteHiddenWait();
 }
 
 /**
@@ -573,8 +628,9 @@ function checkInPage(timedOut) {
       inPageCheck.late = true;
       return;
     }
+    const { started } = inPageCheck;
     inPageCheck = null;
-    fail();
+    fail(started ? "not-finished" : "not-started");
   }
 }
 
@@ -583,8 +639,9 @@ function checkInPage(timedOut) {
  * video does.
  * @param {Element} app - The page's <ytd-app> or <ytm-app>.
  * @param {URL} watchUrl - The Short's /watch URL.
- * @param {() => void} fail - Called if the page isn't the normal player for the
- *   Short within IN_PAGE_TIMEOUT_MS, counted while the tab is showing.
+ * @param {(reason: string) => void} fail - Called if the page isn't the normal
+ *   player for the Short within IN_PAGE_TIMEOUT_MS, counted while the tab is
+ *   showing. reason is "not-started" or "not-finished" (see FAILURE_TEXT).
  */
 function navigateInPage(app, watchUrl, fail) {
   const videoId = watchUrl.searchParams.get("v");
@@ -614,6 +671,7 @@ function navigateInPage(app, watchUrl, fail) {
     started: false,
     late: false,
   };
+  noteHiddenWait();
   if (mobile) {
     window.dispatchEvent(new CustomEvent("navigate", { detail }));
   } else {
@@ -675,12 +733,18 @@ function openInPage(watchUrl) {
     return;
   }
   // YouTube kept the Short on the Shorts player, so don't try it again on this page.
-  const giveUp = () => {
+  // reason says how, for the report form (a key of FAILURE_TEXT).
+  const giveUp = (reason) => {
     failedInPage.add(videoId);
+    failure = {
+      reason,
+      reloaded: readReloaded().includes(videoId),
+      hidden: waitedHidden(videoId),
+    };
     showFallbackNotice();
   };
-  const fail = () => {
-    if (!reloadOnce(videoId)) giveUp();
+  const fail = (reason) => {
+    if (!reloadOnce(videoId)) giveUp(reason);
   };
   // YouTube sent the Short back to the Shorts player right after it opened in the
   // normal player, so opening it again would only start that over.
@@ -690,17 +754,22 @@ function openInPage(watchUrl) {
     Date.now() - lastInPage.at < IN_PAGE_BOUNCE_MS
   ) {
     lastInPage = null;
-    fail();
+    fail("sent-back");
     return;
   }
   afterParse(() => {
     const app = document.querySelector(`ytd-app, ${MOBILE_APP}`);
     if (!app) {
       // A reload wouldn't give the page an app to navigate with.
-      giveUp();
+      giveUp("no-app");
       return;
     }
-    whenAppIdle(app, videoId, () => navigateInPage(app, watchUrl, fail), fail);
+    whenAppIdle(
+      app,
+      videoId,
+      () => navigateInPage(app, watchUrl, fail),
+      () => fail("app-not-ready")
+    );
   });
 }
 

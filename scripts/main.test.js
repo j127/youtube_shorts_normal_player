@@ -1469,6 +1469,133 @@ describe("in-page navigation in a tab opened in the background", () => {
   });
 });
 
+describe("what the report form says about the failure", () => {
+  const LET_THROUGH = "https://www.youtube.com/shorts/abc123?ysnp_fallback=1";
+  // The details field of the notice's report link, one line per item.
+  const details = (page) =>
+    new URL(noticeParts(page.notice).links[0].href).searchParams
+      .get("details")
+      .split("\n");
+
+  // A page with YouTube's app that background.js let through. With
+  // reloadedTab's storage it's the page after the reload, so a failure shows the
+  // notice.
+  function shortsPage(storage, { started = true, visibilityState } = {}) {
+    const app = createApp();
+    const page = loadContentScript(LET_THROUGH, {
+      app,
+      storage,
+      visibilityState,
+    });
+    page.domReady();
+    if (started) page.fire("yt-navigate-finish");
+    return { app, page };
+  }
+
+  test("says YouTube's page didn't finish starting", () => {
+    const { page } = shortsPage(reloadedTab("abc123"), { started: false });
+    page.runTimers(10000);
+    expect(details(page)).toEqual([
+      "Failed: YouTube's page didn't finish starting within 10 seconds",
+      "Reloaded first: yes",
+      "Waited in a background tab: no",
+    ]);
+  });
+
+  test("says YouTube didn't start opening the normal player", () => {
+    const { page } = shortsPage(reloadedTab("abc123"));
+    page.runTimers(8000);
+    expect(details(page)[0]).toBe(
+      "Failed: YouTube didn't start opening the normal player within 8 seconds"
+    );
+  });
+
+  test("says YouTube started opening the normal player but didn't get there", () => {
+    const { page } = shortsPage(reloadedTab("abc123"));
+    page.fire("yt-navigate-start", { url: "/watch?v=abc123" });
+    page.runTimers(8000);
+    expect(page.notice).toBeNull();
+    page.fire("yt-navigate-finish");
+    expect(details(page)[0]).toBe(
+      "Failed: YouTube started opening the normal player but ended up somewhere else"
+    );
+  });
+
+  test("says YouTube sent the Short back", () => {
+    const { page } = shortsPage(reloadedTab("abc123"));
+    page.setUrl("/watch?v=abc123");
+    page.fire("yt-navigate-finish");
+    page.tick(3000);
+    page.fire("yt-navigate-start", { url: "/shorts/abc123" });
+    expect(details(page)[0]).toBe(
+      "Failed: YouTube sent the Short back to the Shorts player right after it opened in the normal player"
+    );
+  });
+
+  test("says it didn't reload when sessionStorage is blocked", () => {
+    const blocked = {
+      getItem: () => {
+        throw new Error("blocked");
+      },
+      setItem: () => {
+        throw new Error("blocked");
+      },
+    };
+    const { page } = shortsPage(blocked);
+    page.runTimers(8000);
+    expect(page.replaced).toEqual([]);
+    expect(details(page)[1]).toBe("Reloaded first: no");
+  });
+
+  test("says the tab was in the background before the reload", () => {
+    const storage = createStorage();
+    const first = shortsPage(storage, {
+      started: false,
+      visibilityState: "hidden",
+    });
+    first.page.setVisibility("visible");
+    first.page.runTimers(10000);
+    expect(first.page.replaced).toEqual([LET_THROUGH]);
+
+    const { page } = shortsPage(storage);
+    page.runTimers(8000);
+    expect(details(page)).toEqual([
+      "Failed: YouTube didn't start opening the normal player within 8 seconds",
+      "Reloaded first: yes",
+      "Waited in a background tab: yes",
+    ]);
+  });
+
+  test("says the tab was hidden while YouTube was opening the normal player", () => {
+    const { page } = shortsPage(reloadedTab("abc123"));
+    page.setVisibility("hidden");
+    page.setVisibility("visible");
+    page.runTimers(8000);
+    expect(details(page)[2]).toBe("Waited in a background tab: yes");
+  });
+
+  test("doesn't count a background tab that was waiting for another Short", () => {
+    const storage = reloadedTab("abc123");
+    storage.setItem("youtubeShortsNormalPlayer:hiddenWait", "other1");
+    const { page } = shortsPage(storage);
+    page.runTimers(8000);
+    expect(details(page)[2]).toBe("Waited in a background tab: no");
+  });
+
+  test("doesn't count hiding the tab when nothing was waiting", () => {
+    const { page } = shortsPage(reloadedTab("abc123"), { started: false });
+    page.fire("yt-navigate-start", { url: "/watch?v=other1" });
+    page.setVisibility("hidden");
+    page.setVisibility("visible");
+    expect(page.waiting).toEqual([]);
+    expect(
+      page.context.sessionStorage.getItem(
+        "youtubeShortsNormalPlayer:hiddenWait"
+      )
+    ).toBeNull();
+  });
+});
+
 describe("fallback notice", () => {
   const LET_THROUGH = "https://www.youtube.com/shorts/abc123?ysnp_fallback=1";
 
@@ -1523,6 +1650,12 @@ describe("fallback notice", () => {
       // No share ID or other query parameters.
       link: "https://m.youtube.com/shorts/abc123",
       versions: "Extension 1.6.2, Firefox 159 on Windows",
+      // This page has no <ytm-app>, so there was nothing to reload or wait for.
+      details: [
+        "Failed: The page had no YouTube app to open the normal player with",
+        "Reloaded first: no",
+        "Waited in a background tab: no",
+      ].join("\n"),
     });
   });
 
@@ -1554,6 +1687,23 @@ describe("fallback notice", () => {
     }
     // Reports are counted by this label.
     expect(template).toContain('labels: ["youtube-bounce"]');
+    // A Short opened in a new tab can fail where one opened in the same tab works
+    // (issue #105), so the form asks.
+    expect(template).toContain("id: opened\n");
+  });
+
+  test("the report form warns against running scripts from comments", () => {
+    // Someone posted malware disguised as a fix in issue #107.
+    const template = readFileSync(
+      join(
+        import.meta.dir,
+        "../.github/ISSUE_TEMPLATE/shorts-player-notice.yaml"
+      ),
+      "utf8"
+    );
+    expect(template).toContain(
+      "Never run a command or script that someone posts in a comment"
+    );
   });
 
   test("is announced to screen readers and keeps YouTube's styles out", () => {
