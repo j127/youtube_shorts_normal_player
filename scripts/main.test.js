@@ -86,6 +86,7 @@ function loadContentScript(
   } = {}
 ) {
   let current = new URL(href);
+  let currentApp = app;
   let clock = now;
   const replaced = [];
   const listeners = { document: {}, window: {} };
@@ -143,8 +144,9 @@ function loadContentScript(
       addEventListener: addListener("document"),
       // Handles a selector list like "ytd-app, ytm-app".
       querySelector: (selector) =>
-        app && selector.split(",").some((s) => s.trim() === app.localName)
-          ? app
+        currentApp &&
+        selector.split(",").some((s) => s.trim() === currentApp.localName)
+          ? currentApp
           : null,
       querySelectorAll: () => links,
       createElement,
@@ -209,6 +211,15 @@ function loadContentScript(
       context.document.readyState = "complete";
       callListeners("window", "load", {});
     },
+    // Something sent the page elsewhere while it was loading, as BlockTube's
+    // "Block Youtube Shorts videos" option does. Firefox stops the page where it
+    // is, sets readyState to "complete", and fires DOMContentLoaded, but never load.
+    cutShort: () => {
+      context.document.readyState = "complete";
+      callListeners("document", "DOMContentLoaded", {});
+    },
+    // YouTube's app element appears on the page (from createApp).
+    setApp: (next) => (currentApp = next),
     pageshow: (persisted) => callListeners("window", "pageshow", { persisted }),
     // The user switched to the tab ("visible") or away from it ("hidden").
     setVisibility: (state) => {
@@ -619,6 +630,7 @@ describe("Shorts player fallback (YouTube sends /watch back to /shorts/)", () =>
     const third = loadContentScript(SHORT, { storage });
     expect(third.replaced).toEqual([]);
     third.domReady();
+    third.load();
     expect(third.notice).not.toBeNull();
 
     // Other Shorts in the tab now stay on the Shorts player too.
@@ -648,6 +660,7 @@ describe("Shorts player fallback (YouTube sends /watch back to /shorts/)", () =>
     page.mutate();
     expect(page.replaced).toEqual([]);
     page.domReady();
+    page.load();
     expect(page.notice).not.toBeNull();
   });
 });
@@ -739,6 +752,36 @@ describe("in-page navigation to the normal player (bounced tabs)", () => {
     const page = loadContentScript(LET_THROUGH, { readyState: "complete" });
     expect(page.notice).not.toBeNull();
     expect(page.waiting).toEqual([30000]);
+  });
+
+  test("decides there's no app only once the page has loaded", () => {
+    const page = loadContentScript(LET_THROUGH);
+    page.domReady();
+    expect(page.notice).toBeNull();
+    expect(page.waiting).toEqual([]);
+    page.load();
+    expect(page.notice).not.toBeNull();
+    expect(page.replaced).toEqual([]);
+  });
+
+  test("doesn't show the notice when another extension sends the page elsewhere", () => {
+    const page = loadContentScript(LET_THROUGH);
+    page.cutShort();
+    expect(page.notice).toBeNull();
+    expect(page.replaced).toEqual([]);
+    expect(page.waiting).toEqual([]);
+  });
+
+  test("opens the Short if YouTube's app is there once the page has loaded", () => {
+    const app = createApp();
+    const page = loadContentScript(LET_THROUGH);
+    page.domReady();
+    page.setApp(app);
+    page.load();
+    expect(app.dispatched).toEqual([]);
+    page.fire("yt-navigate-finish");
+    expect(opened(app)).toEqual(["abc123"]);
+    expect(page.notice).toBeNull();
   });
 
   test("opens later Shorts in the tab once YouTube's navigation finishes", () => {
@@ -1601,10 +1644,12 @@ describe("what the report form says about the failure", () => {
 describe("fallback notice", () => {
   const LET_THROUGH = "https://www.youtube.com/shorts/abc123?ysnp_fallback=1";
 
-  test("waits for the page to be parsed", () => {
+  test("waits for the page to load", () => {
     const page = loadContentScript(LET_THROUGH);
     expect(page.notice).toBeNull();
     page.domReady();
+    expect(page.notice).toBeNull();
+    page.load();
     expect(page.notice).not.toBeNull();
   });
 

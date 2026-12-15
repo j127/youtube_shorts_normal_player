@@ -558,6 +558,27 @@ function afterParse(fn) {
 }
 
 /**
+ * Run fn once the window's load event has fired. If the page is left before it
+ * finishes loading, fn never runs.
+ * @param {() => void} fn
+ */
+function afterLoad(fn) {
+  if (pageLoaded) {
+    fn();
+  } else {
+    window.addEventListener("load", fn, { once: true });
+  }
+}
+
+/**
+ * @returns {Element|null} YouTube's app element: <ytd-app> on the desktop site,
+ *   <ytm-app> on m.youtube.com, or null if the page has neither.
+ */
+function findApp() {
+  return document.querySelector(`ytd-app, ${MOBILE_APP}`);
+}
+
+/**
  * @param {Element} app - The page's <ytd-app> or <ytm-app>.
  * @returns {boolean} True if YouTube's app can take a navigation now: a navigation
  *   of its own has finished on this page, none is running, and on m.youtube.com the
@@ -727,8 +748,8 @@ function reloadOnce(videoId) {
  * Open a Short in the normal player with an in-page navigation, in a tab where
  * YouTube redirects full page loads of /watch to /shorts/. If that fails, reloads
  * the page to try again, once per Short per tab, and after that shows the notice.
- * Shows the notice right away if the page has no <ytd-app> or <ytm-app> to
- * navigate with.
+ * Shows the notice without a reload if the page has loaded with no <ytd-app> or
+ * <ytm-app> to navigate with.
  * @param {URL} watchUrl - The Short's /watch URL.
  */
 function openInPage(watchUrl) {
@@ -762,19 +783,34 @@ function openInPage(watchUrl) {
     fail("sent-back");
     return;
   }
-  afterParse(() => {
-    const app = document.querySelector(`ytd-app, ${MOBILE_APP}`);
-    if (!app) {
-      // A reload wouldn't give the page an app to navigate with.
-      giveUp("no-app");
-      return;
-    }
+  const start = (app) =>
     whenAppIdle(
       app,
       videoId,
       () => navigateInPage(app, watchUrl, fail),
       () => fail("app-not-ready")
     );
+  afterParse(() => {
+    const app = findApp();
+    if (app) {
+      start(app);
+      return;
+    }
+    // Decide that the page has no app only once it has loaded. When something sends
+    // the page elsewhere while it's loading, Firefox stops it there and fires
+    // DOMContentLoaded on the part it has, which has no app yet, but it never fires
+    // load. In December 2026 a Firefox user saw the notice flash on a blank page
+    // that way (in an AMO review): BlockTube's "Block Youtube Shorts videos" option
+    // sends every Shorts page to the home page as it loads.
+    afterLoad(() => {
+      const loadedApp = findApp();
+      if (loadedApp) {
+        start(loadedApp);
+        return;
+      }
+      // A reload wouldn't give the page an app to navigate with.
+      giveUp("no-app");
+    });
   });
 }
 
